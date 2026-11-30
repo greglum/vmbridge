@@ -262,6 +262,20 @@ export interface VmStats {
   disk: Usage | null;
   /** Memory is nearly full or tasks often wait on it. */
   highMemory: boolean;
+  /** NVIDIA GPUs, read with nvidia-smi. Empty on a VM without one. */
+  gpus: GpuStats[];
+}
+
+/** One GPU. A value the GPU does not report is null. */
+export interface GpuStats {
+  name: string;
+  /** Share of the last sample period a kernel ran on the GPU, 0 to 1. */
+  usage: number | null;
+  memory: Usage | null;
+  /** Degrees Celsius. */
+  temperature: number | null;
+  /** Watts. */
+  power: { draw: number; limit: number | null } | null;
 }
 
 export interface VmInfo {

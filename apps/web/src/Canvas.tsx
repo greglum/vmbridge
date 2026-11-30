@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Alert02Icon, Cancel01Icon, CenterFocusIcon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
-import { vmSizes, type BridgeUpdate, type ClientInfo, type Overview, type ProjectInfo, type ProviderId, type SessionAgent, type TrafficEvent, type Usage, type VmInfo, type VmSize, type VmState, type VmStats } from "@vmbridge/contracts";
+import { vmSizes, type BridgeUpdate, type ClientInfo, type GpuStats, type Overview, type ProjectInfo, type ProviderId, type SessionAgent, type TrafficEvent, type Usage, type VmInfo, type VmSize, type VmState, type VmStats } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -724,6 +724,34 @@ function Meter({ label, value, share, high }: { label: string; value: string; sh
   );
 }
 
+function Reading({ label, value, high }: { label: string; value: string; high?: boolean }) {
+  return (
+    <div className="flex items-baseline justify-between gap-6 text-[13px]">
+      <span className="text-muted-foreground">{label}</span>
+      <span className={cn("truncate font-mono text-xs leading-5", high && "text-destructive")}>{value}</span>
+    </div>
+  );
+}
+
+function Gpu({ gpu, label }: { gpu: GpuStats; label: string }) {
+  // "NVIDIA GeForce RTX 4090" reads as "RTX 4090".
+  const name = gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/, "");
+  return (
+    <>
+      {gpu.usage === null ? (
+        <Reading label={label} value={name} />
+      ) : (
+        <Meter label={label} value={`${Math.round(gpu.usage * 100)}% of ${name}`} share={gpu.usage} />
+      )}
+      {gpu.memory && <Meter label={`${label} memory`} value={usage(gpu.memory)} share={gpu.memory.used / gpu.memory.total} />}
+      {gpu.temperature !== null && <Reading label={`${label} temperature`} value={`${Math.round(gpu.temperature)}°C`} high={gpu.temperature >= 85} />}
+      {gpu.power && (
+        <Reading label={`${label} power`} value={gpu.power.limit ? `${Math.round(gpu.power.draw)} / ${Math.round(gpu.power.limit)} W` : `${Math.round(gpu.power.draw)} W`} />
+      )}
+    </>
+  );
+}
+
 function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
   return (
     <section className="flex flex-col gap-2">
@@ -734,12 +762,7 @@ function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
       {stats ? (
         <div className="flex flex-col gap-3">
           {stats.memory && <Meter label="Memory" value={usage(stats.memory)} share={stats.memory.used / stats.memory.total} high={stats.highMemory} />}
-          {stats.memoryPressure !== null && (
-            <div className="flex items-baseline justify-between gap-6 text-[13px]">
-              <span className="text-muted-foreground">Memory pressure</span>
-              <span className={cn("font-mono text-xs leading-5", stats.memoryPressure >= 10 && "text-destructive")}>{stats.memoryPressure.toFixed(1)}%</span>
-            </div>
-          )}
+          {stats.memoryPressure !== null && <Reading label="Memory pressure" value={`${stats.memoryPressure.toFixed(1)}%`} high={stats.memoryPressure >= 10} />}
           {stats.cpu && (
             <Meter
               label="CPU"
@@ -748,6 +771,9 @@ function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
             />
           )}
           {stats.disk && <Meter label="Disk" value={usage(stats.disk)} share={stats.disk.used / stats.disk.total} />}
+          {stats.gpus.map((gpu, index) => (
+            <Gpu key={index} gpu={gpu} label={stats.gpus.length > 1 ? `GPU ${index + 1}` : "GPU"} />
+          ))}
         </div>
       ) : (
         <p className="text-[13px] text-muted-foreground">Measuring.</p>
