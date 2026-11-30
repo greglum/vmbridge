@@ -135,6 +135,9 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
     `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
+    // prompts as root unless this says it is in one.
+    "export IS_SANDBOX=1",
     // Not exported: only start-t3.sh reads it, to record what the server starts with.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];
