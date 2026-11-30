@@ -248,6 +248,33 @@ describe("Vast.ai offer search", () => {
     expect((searches[1]!.machine_id as { notin: number[] }).notin).not.toContain(9002);
   });
 
+  test("a machine where setup fails after SSH worked is not left out of later searches", async () => {
+    let rented = 0;
+    const searches: Record<string, unknown>[] = [];
+    const { fetch } = fakeApi((call) => {
+      if (call.path === "/v0/ssh/" && call.method === "GET") return { json: [{ id: 1, public_key: "ssh-ed25519 AAAAvmbridge vmbridge" }] };
+      if (call.path === "/v0/bundles/") {
+        searches.push(call.body as Record<string, unknown>);
+        return { json: { offers: [{ id: 301, machine_id: 9101, gpu_name: "GTX 1070", dph_total: 0.058 }, { id: 302, machine_id: 9102, gpu_name: "GTX 1660 S", dph_total: 0.067 }] } };
+      }
+      if (call.path.startsWith("/v0/asks/")) return { json: { success: true, new_contract: 7 + rented++ } };
+      const id = Number(call.path.split("/")[3]);
+      if (call.method === "GET" && id >= 7) return { json: { instances: { ...instance("running"), id } } };
+      return undefined;
+    });
+    // SSH works everywhere, but setup on the first machine fails, as when a package mirror is down.
+    const transport: Transport = {
+      ...recordingTransport().transport,
+      run: async (id, command) => ({ exitCode: id === "7" && command.includes("mkdir -p /workspace") ? 100 : 0, stdout: new Uint8Array(), stderr: "" }),
+    };
+    const provider = vast({ apiKey: "vast_secret", fetch, transport, publicKey, timing });
+
+    expect((await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } })).id).toBe("8");
+    await provider.create({ key: "vm-2", size: "small", labels: { vmbridge: "b1" } });
+
+    expect((searches[1]!.machine_id as { notin: number[] } | undefined)?.notin ?? []).not.toContain(9101);
+  });
+
   test("a skipped machine is searched again after a day", () => {
     skipMachine(424242, 0);
     expect(skippedMachines(1_000)).toContain(424242);
@@ -267,6 +294,9 @@ describe("Vast.ai offer search", () => {
 
   test("a max price that is not a price is refused with a reason, and an empty one sets no limit", () => {
     expect(maxPrice("")).toBeUndefined();
+    expect(maxPrice("   ")).toBeUndefined();
+    expect(maxPrice("$0.50")).toBe(0.5);
+    expect(() => maxPrice("$")).toThrow("must be a number of dollars");
     expect(maxPrice(" 1.25 ")).toBe(1.25);
     expect(() => maxPrice("cheap")).toThrow("must be a number of dollars");
     expect(() => maxPrice("0")).toThrow("must be a number of dollars");

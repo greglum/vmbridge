@@ -103,10 +103,12 @@ export function skipMachine(machine: number, now = Date.now()) {
 
 /** The highest price per hour a setting allows, or undefined for none. Throws a readable error for a value that is not a price. */
 export function maxPrice(value: string | undefined) {
-  const text = value?.trim().replace(/^\$/, "");
-  if (!text) return undefined;
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const text = trimmed.replace(/^\$/, "").trim();
   const price = Number(text);
-  if (!Number.isFinite(price) || price <= 0) throw fail(`The Vast.ai max price per hour must be a number of dollars, such as 0.50, not "${value}".`, "invalid_argument");
+  // Number("") is 0, so a lone "$" is refused here too.
+  if (!text || !Number.isFinite(price) || price <= 0) throw fail(`The Vast.ai max price per hour must be a number of dollars, such as 0.50, not "${value}".`, "invalid_argument");
   return price;
 }
 
@@ -164,6 +166,14 @@ export type VastProvider = Provider<Record<string, never>, "pause" | "size"> & {
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "vast", sandboxId });
+
+/** Errors that show the rented machine itself is broken: its container stopped or never started, or SSH never let VM Bridge in. */
+const machineFaults = new WeakSet<object>();
+function machineFault(message: string, code: ErrorCode, sandboxId: string) {
+  const error = fail(message, code, sandboxId);
+  machineFaults.add(error);
+  return error;
+}
 
 /** ssh's own last line on a failed connection, as ": reason", with any IPv4 address left out. */
 function sshReason(stderr: string) {
@@ -331,7 +341,7 @@ export function vast(options: VastOptions): VastProvider {
       const status = current.actual_status ?? "";
       if (status !== "exited" && status !== "stopped") left = true;
       if ((status === "exited" && left) || status === "offline") {
-        throw fail(`The Vast.ai machine ${status === "exited" ? "stopped its container" : "went offline"} while starting`, "unavailable", id);
+        throw machineFault(`The Vast.ai machine ${status === "exited" ? "stopped its container" : "went offline"} while starting`, "unavailable", id);
       }
       if (current.cur_state === "scheduling" || status === "scheduling") scheduling ??= Date.now();
       if (scheduling !== undefined && Date.now() - scheduling > timing.schedulingMs) {
@@ -347,9 +357,9 @@ export function vast(options: VastOptions): VastProvider {
       }
       const sshGivenUp = running !== undefined && Date.now() - running > timing.sshMs;
       if (sshError !== undefined && (sshGivenUp || Date.now() > deadline)) {
-        throw fail(`The Vast.ai machine runs but did not answer over SSH${sshError}`, "timeout", id);
+        throw machineFault(`The Vast.ai machine runs but did not answer over SSH${sshError}`, "timeout", id);
       }
-      if (Date.now() > deadline) throw fail("The Vast.ai machine did not start in time", "timeout", id);
+      if (Date.now() > deadline) throw machineFault("The Vast.ai machine did not start in time", "timeout", id);
       await sleep(timing.pollMs);
     }
   }
@@ -450,8 +460,9 @@ export function vast(options: VastOptions): VastProvider {
         return info(ready, labels);
       } catch (error) {
         lastError = error;
-        // The machine rented but would not start or let VM Bridge in: the next VM should not rent it again.
-        if (offer.machine_id !== undefined) skipMachine(offer.machine_id);
+        // The machine itself would not start or let VM Bridge in: the next VM should not rent it again. Other failures,
+        // such as an API error or setup failing after SSH worked, say nothing about the machine.
+        if (offer.machine_id !== undefined && machineFaults.has(error as object)) skipMachine(offer.machine_id);
         await destroy(id).catch(() => {});
       }
     }
