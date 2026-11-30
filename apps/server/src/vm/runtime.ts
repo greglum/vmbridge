@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
-import { releaseRepo } from "../release.ts";
 import type { Box } from "../providers/index.ts";
 import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTools } from "./screen-tools.ts";
 
@@ -191,22 +190,6 @@ export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
 export const installOpenCodeCli = `(command -v flock >/dev/null && flock 9; ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" || npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2) 9>${openCodeDir}/cli.lock`;
 
 /**
- * VM Bridge's bundle of one `t3` version, its runtime, and the newest Codex and Claude Code, installed under `root` on
- * x64 glibc Linux. scripts/vm-tools.ts builds it, and .github/workflows/vm-tools.yml publishes it every two days with
- * T3's latest stable release, so a VM without the agent CLIs gets them in one download instead of npm installs.
- */
-export const vmTools = {
-  url: `https://github.com/${releaseRepo}/releases/download/vm-tools`,
-  asset: (t3Version: string) => `vm-tools-t3-${t3Version}-linux-x64.tar.gz`,
-  /** What setup takes from the bundle for each package it lacks, under `root`. `$version` is the `t3` version. */
-  parts: {
-    "t3@*": ["npm/lib/node_modules/t3", "npm/bin/t3", "t3-home/runtime/versions/$version"],
-    "@openai/codex": ["npm/lib/node_modules/@openai/codex", "npm/bin/codex"],
-    "@anthropic-ai/claude-code": ["npm/lib/node_modules/@anthropic-ai/claude-code", "npm/bin/claude"],
-  },
-};
-
-/**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
  * it while the VM's stamp matches, so changing this text makes every VM run it once more.
  */
@@ -263,46 +246,12 @@ mkdir -p "$root/gh-config"
 mkdir -p ${openCodeDir}
 setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2>&1 < /dev/null &
 
-# Images usually have Node and the agent CLIs already: install only what is missing.
-find_missing() {
-  missing=()
-  local installed
-  installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
-  [ "$installed" = "$version" ] || missing+=("t3@$version")
-  command -v codex >/dev/null || missing+=(@openai/codex)
-  command -v claude >/dev/null || missing+=(@anthropic-ai/claude-code)
-}
-find_missing
-
-# Without an agent CLI, VM Bridge's bundle (vmTools) brings what is missing in one download from GitHub. Anything it
-# cannot bring, such as a T3 release newer than the bundle, or a bundle that fails its checksum, comes from npm below.
-# Every step is chained, as set -e does not apply inside a function called with ||.
-take_from_bundle() {
-  local file
-  file=${vmTools.asset("$version")}
-  bundle="$(mktemp -d "$root/bundle.XXXXXX")" &&
-    fetch "${vmTools.url}/$file" > "$bundle/$file" &&
-    fetch "${vmTools.url}/$file.sha256" > "$bundle/$file.sha256" &&
-    (cd "$bundle" && sha256sum --check --status "$file.sha256") &&
-    tar -xzf "$bundle/$file" --no-same-owner -C "$bundle" || return 1
-  local package part
-  for package in "\${missing[@]}"; do
-    case "$package" in
-      ${Object.entries(vmTools.parts)
-        .map(([pattern, parts]) => `${pattern}) set -- ${parts.map((part) => `"${part}"`).join(" ")} ;;`)
-        .join("\n      ")}
-    esac
-    # Renames on the same disk: a part is never left half-copied.
-    for part; do
-      mkdir -p "$root/$(dirname "$part")" && rm -rf "\${root:?}/$part" && mv "$bundle/$part" "$root/$part" || return 1
-    done
-  done
-}
-if { ! command -v codex >/dev/null || ! command -v claude >/dev/null; } && [ "$(uname -m)" = x86_64 ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
-  take_from_bundle || echo "Could not use VM Bridge's bundle for T3 $version. Installing from npm." >&2
-  rm -rf "\${bundle:-}"
-  find_missing
-fi
+# Images usually have Node and the agent CLIs already: install only what is missing, in one npm run.
+missing=()
+installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
+[ "$installed" = "$version" ] || missing+=("t3@$version")
+command -v codex >/dev/null || missing+=(@openai/codex)
+command -v claude >/dev/null || missing+=(@anthropic-ai/claude-code)
 [ \${#missing[@]} -eq 0 ] || npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "\${missing[@]}"
 mkdir -p "$root/codex" "$root/claude"
 # The npm launcher downloads the T3 runtime on first use. Do it now rather than during a request.
