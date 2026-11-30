@@ -204,6 +204,25 @@ stamp="$2"
 
 fetch() { if command -v curl >/dev/null; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }
 
+# The GitHub CLI, for agents opening pull requests. It signs in with GH_TOKEN. A pinned release, as GitHub's API
+# refuses anonymous calls from IPs that many VMs share (boxd), while release downloads have no such limit.
+# Optional: setup goes on without it. Every step is chained, as set -e does not apply inside a function called with ||.
+ghversion=2.105.0
+install_gh() {
+  local gharch
+  case "$(uname -m)" in x86_64) gharch=amd64 ;; aarch64|arm64) gharch=arm64 ;; *) return 1 ;; esac
+  # A new name each time, as for \`put\`.
+  ghnew="$(mktemp -d "$root/gh.XXXXXX")" &&
+    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$ghnew" --strip-components=1 &&
+    rm -rf "$root/gh" && mv "$ghnew" "$root/gh"
+}
+# In the background, from the start: it needs neither Node nor npm.
+if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; then
+  { install_gh || { rm -rf "\${ghnew:-}"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }; } &
+  gh_pid=$!
+fi
+mkdir -p "$root/gh-config"
+
 # t3 needs Node 20.11 or later (import.meta.dirname). E2B's base image has 20.9.
 node_ok() {
   command -v node >/dev/null || return 1
@@ -222,40 +241,26 @@ if ! command -v git >/dev/null; then
   else apt-get update -qq && apt-get install -y -qq git; fi
 fi
 
-# The GitHub CLI, for agents opening pull requests. It signs in with GH_TOKEN. A pinned release, as GitHub's API
-# refuses anonymous calls from IPs that many VMs share (boxd), while release downloads have no such limit.
-# Optional: setup goes on without it. Every step is chained, as set -e does not apply inside a function called with ||.
-ghversion=2.105.0
-install_gh() {
-  local gharch
-  case "$(uname -m)" in x86_64) gharch=amd64 ;; aarch64|arm64) gharch=arm64 ;; *) return 1 ;; esac
-  # A new name each time, as for \`put\`.
-  ghnew="$(mktemp -d "$root/gh.XXXXXX")" &&
-    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$ghnew" --strip-components=1 &&
-    rm -rf "$root/gh" && mv "$ghnew" "$root/gh"
-}
-# Beside the npm install below.
-if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; then
-  { install_gh || { rm -rf "\${ghnew:-}"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }; } &
-  gh_pid=$!
-fi
-mkdir -p "$root/gh-config"
-
 # OpenCode's CLI, for \`vb opencode\`, in the background: setup does not wait for it, and OpenCode's start waits only
 # if it is still installing then.
 mkdir -p ${openCodeDir}
 setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2>&1 < /dev/null &
 
-# Images usually have Node and the agent CLIs already: install only what is missing, in one npm run.
-missing=()
+# Images usually have Node and the agent CLIs already: install only what is missing. T3 goes first, on its own: its
+# npm launcher downloads T3's runtime on first use, which takes about as long as installing the agent CLIs, so that
+# download runs beside their npm install rather than during a request.
+npm_install() { npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "$@"; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
-[ "$installed" = "$version" ] || missing+=("t3@$version")
-command -v codex >/dev/null || missing+=(@openai/codex)
-command -v claude >/dev/null || missing+=(@anthropic-ai/claude-code)
-[ \${#missing[@]} -eq 0 ] || npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "\${missing[@]}"
+[ "$installed" = "$version" ] || npm_install "t3@$version"
+# Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
+{ t3 --version >/dev/null || t3 --version >/dev/null; } &
+t3_pid=$!
+agents=()
+command -v codex >/dev/null || agents+=(@openai/codex)
+command -v claude >/dev/null || agents+=(@anthropic-ai/claude-code)
+[ \${#agents[@]} -eq 0 ] || npm_install "\${agents[@]}"
 mkdir -p "$root/codex" "$root/claude"
-# The npm launcher downloads the T3 runtime on first use. Do it now rather than during a request.
-t3 --version >/dev/null
+wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
 git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || git config --global --add include.path "$root/gitconfig"

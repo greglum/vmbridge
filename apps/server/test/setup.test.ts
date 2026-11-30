@@ -149,21 +149,40 @@ describe("VM setup", () => {
     expect(log("curl.log")).toHaveLength(1);
   });
 
-  test("installs only what is missing in one npm run, then skips setup until the T3 version changes", async () => {
+  test("installs only what is missing, then skips setup until the T3 version changes", async () => {
     // OpenCode's CLI installs in the background, and may or may not have started by the time the log is read.
     const installs = () => log("npm.log").filter((line) => !line.includes("@opencode/cli@"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0 @anthropic-ai\/claude-code$/)]);
+    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(/ @anthropic-ai\/claude-code$/)]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
 
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(installs()).toHaveLength(1);
+    expect(installs()).toHaveLength(2);
     expect(log("curl.log")).toHaveLength(1);
 
     await prepareVm(box, "1.0.1", {}, "fingerprint");
-    expect(installs()).toHaveLength(2);
-    expect(installs()[1]).toContain(" t3@1.0.1 ");
+    expect(installs().slice(2)).toEqual([expect.stringMatching(/ t3@1\.0\.1$/), expect.stringMatching(/ @anthropic-ai\/claude-code$/)]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
+  });
+
+  test("T3's runtime downloads while npm installs the agent CLIs, and setup waits for both", async () => {
+    // A launcher that takes a moment to download, and an npm that notes when it runs. Each writes to the same log.
+    writeFileSync(join(dir, "bin", "t3"), '#!/bin/sh\necho "t3 start" >> "$NPM_LOG"; sleep 1; echo "t3 done" >> "$NPM_LOG"\n');
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    const order = log("npm.log").filter((line) => !line.includes("@opencode/cli@")).map((line) => line.replace(/^install .* /, "npm "));
+    expect(order.toSorted()).toEqual(["npm @anthropic-ai/claude-code", "npm t3@1.0.0", "t3 done", "t3 start"]);
+    // The download starts once T3 is installed, and the agents' install starts before it ends.
+    expect(order.indexOf("npm t3@1.0.0")).toBeLessThan(order.indexOf("t3 start"));
+    expect(order.indexOf("npm @anthropic-ai/claude-code")).toBeLessThan(order.indexOf("t3 done"));
+    expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
+  }, 15_000);
+
+  test("a T3 runtime download cut off partway is tried once more", async () => {
+    // Fails the first time, as the launcher does when the connection drops, then works.
+    writeFileSync(join(dir, "bin", "t3"), `#!/bin/sh\n[ -e "${dir}/tried" ] && exit 0\ntouch "${dir}/tried"; echo "t3: terminated" >&2; exit 1\n`);
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    expect(runs.at(-1)!.stderr).toContain("t3: terminated");
+    expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
   });
 
   test("one exec writes the sign-ins from stdin and reports T3, its sign-ins and the skills manifest", async () => {
