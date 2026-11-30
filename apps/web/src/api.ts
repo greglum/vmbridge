@@ -67,11 +67,14 @@ export function useLive() {
   useEffect(() => {
     let cancelled = false;
     let streaming = false;
-    // Cloudflare's quick tunnels hold event streams back, so until the stream delivers, read the same data every few seconds.
-    // Stream events that arrive while the traffic list loads, which the list may have been read before.
+    // Stream events that arrive while the traffic list loads, which the list may have been read before. Set only while
+    // a load is under way.
     let arrived: TrafficEvent[] | undefined;
     let loads = 0;
     const loadTraffic = (onlyWhileWaiting: boolean) => {
+      // A poll leaves a load still under way to finish. Otherwise polls every 5 seconds would each replace a slower one,
+      // and none would ever count.
+      if (onlyWhileWaiting && arrived) return;
       const load = ++loads;
       arrived = [];
       void api<TrafficEvent[]>("/traffic").then(
@@ -92,6 +95,7 @@ export function useLive() {
     const loadOverview = () => void api<Overview>("/overview").then((next) => !cancelled && !streaming && setOverview(next), () => {});
     loadTraffic(false);
     loadOverview();
+    // Cloudflare's quick tunnels hold event streams back, so until the stream delivers, read the same data every few seconds.
     const polling = setInterval(() => {
       loadTraffic(true);
       loadOverview();
@@ -134,7 +138,8 @@ export function useLive() {
         const live = JSON.parse(event.data as string) as LiveMessage;
         if (live.type === "overview") setOverview(live.overview);
         else {
-          arrived?.push(live.event);
+          // Bounded like the list itself, in case the load takes a long time.
+          if (arrived) arrived = trimTraffic([...arrived, live.event]);
           setTraffic((current) => trimTraffic([...current, live.event]));
         }
       };
