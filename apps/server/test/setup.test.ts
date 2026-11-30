@@ -3,14 +3,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, setupStamp, t3Port, vmTools, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
-// and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
+// and only when GH_DOWNLOADS is set, and VM Bridge's bundle, from the folder in BUNDLE. Everything else fails, as
+// GitHub's API does for anonymous calls from boxd.
 const fakeCurl = `#!/bin/bash
 for url; do :; done
 echo "$url" >> "$CURL_LOG"
 case "$url" in
+  ${vmTools.url}/*)
+    [ -n "\${BUNDLE:-}" ] && cat "$BUNDLE/\${url##*/}" ;;
   https://github.com/cli/cli/releases/download/*)
     [ -n "\${GH_DOWNLOADS:-}" ] || exit 22
     version="\${url##*/gh_}"; version="\${version%%_linux*}"
@@ -57,8 +60,10 @@ beforeEach(() => {
   });
   const bin = join(dir, "bin");
   mkdirSync(bin);
-  // npm logs what it was asked to install. t3 and codex are on the image; claude is not.
-  for (const [name, text] of Object.entries({ curl: fakeCurl, npm: '#!/bin/sh\necho "$*" >> "$NPM_LOG"\n', t3: "#!/bin/sh\n", codex: "#!/bin/sh\n" })) {
+  // npm logs what it was asked to install. t3 and codex are on the image; claude is not. Not glibc, so setup leaves
+  // VM Bridge's bundle alone, as it would on macOS, wherever the tests run.
+  const fakes = { curl: fakeCurl, npm: '#!/bin/sh\necho "$*" >> "$NPM_LOG"\n', t3: "#!/bin/sh\n", codex: "#!/bin/sh\n", getconf: "#!/bin/sh\nexit 1\n" };
+  for (const [name, text] of Object.entries(fakes)) {
     writeFileSync(join(bin, name), text);
     chmodSync(join(bin, name), 0o755);
   }
@@ -164,6 +169,47 @@ describe("VM setup", () => {
     expect(installs()).toHaveLength(2);
     expect(installs()[1]).toContain(" t3@1.0.1 ");
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
+  });
+
+  test("on x64 glibc Linux, takes what is missing from VM Bridge's bundle, and installs from npm when it fails its checksum", async () => {
+    for (const [name, text] of Object.entries({ uname: "#!/bin/sh\necho x86_64\n", getconf: "#!/bin/sh\necho glibc 2.39\n" })) {
+      writeFileSync(join(dir, "bin", name), text);
+      chmodSync(join(dir, "bin", name), 0o755);
+    }
+    symlinkSync(Bun.which("sha256sum")!, join(dir, "bin", "sha256sum"));
+    // A bundle laid out as scripts/vm-tools.ts builds it: each part's tool answers with where it came from.
+    const tree = join(dir, "tree");
+    for (const part of Object.values(vmTools.parts).flat()) mkdirSync(join(tree, part.replace("$version", "1.0.0")), { recursive: true });
+    for (const tool of ["t3", "codex", "claude"]) {
+      rmSync(join(tree, "npm/bin", tool), { recursive: true });
+      writeFileSync(join(tree, "npm/bin", tool), `#!/bin/sh\necho bundle\n`);
+      chmodSync(join(tree, "npm/bin", tool), 0o755);
+    }
+    writeFileSync(join(tree, "npm/lib/node_modules/t3/package.json"), '{"version":"1.0.0"}');
+    env.BUNDLE = join(dir, "bundle");
+    mkdirSync(env.BUNDLE);
+    const file = vmTools.asset("1.0.0");
+    Bun.spawnSync(["tar", "-czf", join(env.BUNDLE, file), "-C", tree, "npm", "t3-home"]);
+    writeFileSync(join(env.BUNDLE, `${file}.sha256`), Bun.spawnSync(["sha256sum", file], { cwd: env.BUNDLE }).stdout);
+    const installs = () => log("npm.log").filter((line) => !line.includes("@opencode/cli@"));
+
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    expect(installs()).toEqual([]);
+    // t3 at another version and claude came from the bundle; the image's codex stays the one used.
+    expect(Bun.spawnSync([vmFile("npm/bin/claude")]).stdout.toString()).toBe("bundle\n");
+    expect(existsSync(vmFile("npm/lib/node_modules/t3/package.json"))).toBe(true);
+    expect(existsSync(vmFile("t3-home/runtime/versions/1.0.0"))).toBe(true);
+    expect(existsSync(vmFile("npm/bin/codex"))).toBe(false);
+    expect(readdirSync(vmFile("")).filter((name) => name.startsWith("bundle."))).toEqual([]);
+
+    // A newer T3 than the bundle has: its checksum file names another archive, so npm installs it.
+    writeFileSync(join(env.BUNDLE, `${vmTools.asset("1.0.1")}.sha256`), `${"0".repeat(64)}  ${vmTools.asset("1.0.1")}\n`);
+    writeFileSync(join(env.BUNDLE, vmTools.asset("1.0.1")), "not this");
+    rmSync(vmFile("npm/bin/claude"));
+    await prepareVm(box, "1.0.1", {}, "fingerprint");
+    expect(runs.at(-1)!.stderr).toContain("Could not use VM Bridge's bundle for T3 1.0.1. Installing from npm.");
+    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.1 @anthropic-ai\/claude-code$/)]);
+    expect(readdirSync(vmFile("")).filter((name) => name.startsWith("bundle."))).toEqual([]);
   });
 
   test("one exec writes the sign-ins from stdin and reports T3, its sign-ins and the skills manifest", async () => {

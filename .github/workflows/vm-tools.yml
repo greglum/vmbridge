@@ -1,0 +1,68 @@
+# Builds the bundle of T3's latest stable release, Codex and Claude Code that VM setup downloads instead of
+# installing them from npm (vmTools in apps/server/src/vm/runtime.ts), and publishes it to the "vm-tools"
+# prerelease. Every two days, so new VMs get T3 releases and agent updates; by hand from the Actions tab; and as a
+# build-only check on pull requests that change it.
+name: VM tools
+
+on:
+  schedule:
+    - cron: "23 4 */2 * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/vm-tools.yml
+      - scripts/vm-tools.ts
+      - apps/server/src/vm/runtime.ts
+
+# The build installs npm packages, which run their own scripts, so it only gets a read token.
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-tools-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      # The bundle installs at a VM's own paths.
+      - run: sudo mkdir /workspace && sudo chown "$USER" /workspace
+      - run: bun scripts/vm-tools.ts dist/vm-tools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-tools
+          path: dist/vm-tools/*
+
+  # The only job with write access. It never checks out the repo or runs package code.
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-tools
+          path: dist
+      # A prerelease, so VM Bridge's update check and install.sh, which read the latest release, never see it.
+      - run: |
+          gh release view vm-tools > /dev/null 2>&1 ||
+            gh release create vm-tools --prerelease --latest=false --target main --title "VM tools" \
+              --notes "T3's latest stable release, Codex and Claude Code, which VM setup downloads instead of installing them from npm. Rebuilt every two days."
+          gh release upload vm-tools dist/* --clobber
+      # Keeps the newest three T3 versions' bundles (an archive and its checksum each), for VMs on an older version.
+      - run: |
+          gh release view vm-tools --json assets --jq '.assets | sort_by(.createdAt) | reverse | .[6:] | .[].name' |
+            while read -r name; do gh release delete-asset vm-tools "$name" --yes; done
