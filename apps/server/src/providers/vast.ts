@@ -48,13 +48,25 @@ const gpuModels: Record<string, string[]> = {
  * It also stops the instance if VM Bridge goes away, as other providers' idle timers do: VM Bridge keeps an SSH
  * connection open to every VM it has awake, so an hour with none means it is down. The instance stops itself with
  * the key Vast.ai gives every container, which can only start, stop or delete that one instance.
+ *
+ * On some hosts the files Vast.ai writes the SSH keys to have an owner or mode sshd refuses ("bad ownership or modes
+ * for file /root/.ssh/authorized_keys"), so no key works. Vast.ai writes them just after the container starts and
+ * again when a key is added, so the script sets them right every 2 seconds for the first 5 minutes, then every minute.
  */
 export const onstart = `touch /root/.no_auto_tmux
 cat > /root/vmbridge-idle.sh <<'EOF'
 #!/bin/bash
-[ -n "$CONTAINER_API_KEY" ] && [ -n "$CONTAINER_ID" ] || exit 0
+keys() {
+  chown root:root /root /root/.ssh /root/.ssh/authorized_keys 2>/dev/null
+  chmod go-w /root 2>/dev/null
+  chmod 700 /root/.ssh 2>/dev/null
+  chmod 600 /root/.ssh/authorized_keys 2>/dev/null
+}
+for _ in $(seq 150); do keys; sleep 2; done
 idle=0
 while sleep 60; do
+  keys
+  [ -n "$CONTAINER_API_KEY" ] && [ -n "$CONTAINER_ID" ] || continue
   if awk '$4 == "01" && $2 ~ /:0016$/ { found = 1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then idle=0; else idle=$((idle + 1)); fi
   if [ "$idle" -ge ${idleStopMinutes} ]; then
     curl -fsS -X PUT -H "Authorization: Bearer $CONTAINER_API_KEY" -H "Content-Type: application/json" -d '{"state":"stopped"}' "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" && exit 0
@@ -106,7 +118,7 @@ const defaultTiming = {
   bootMs: 12 * 60_000,
   /** A start waits in `scheduling` while the host's GPU is rented to someone else, possibly for good. */
   schedulingMs: 2 * 60_000,
-  /** SSH starts a little after the container. */
+  /** SSH starts a little after the container. A machine running this long that SSH still cannot open is given up. */
   sshMs: 3 * 60_000,
   stopMs: 2 * 60_000,
 };
@@ -277,6 +289,7 @@ export function vast(options: VastOptions): VastProvider {
   async function untilReady(id: string, deadlineMs: number, waking = false) {
     const deadline = Date.now() + deadlineMs;
     let scheduling: number | undefined;
+    let running: number | undefined;
     let left = !waking;
     for (;;) {
       const current = await instance(id);
@@ -291,15 +304,17 @@ export function vast(options: VastOptions): VastProvider {
       }
       let sshError: string | undefined;
       if (status === "running" && sshTarget(current)) {
+        running ??= Date.now();
         targets.delete(id);
         const ssh = await transport.run(id, "true", { timeoutMs: 30_000 }).catch(() => null);
         if (ssh?.exitCode === 0) return current;
         sshError = sshReason(ssh?.stderr ?? "");
       }
-      if (Date.now() > deadline) {
-        if (sshError !== undefined) throw fail(`The Vast.ai machine runs but did not answer over SSH${sshError}`, "timeout", id);
-        throw fail("The Vast.ai machine did not start in time", "timeout", id);
+      const sshGivenUp = running !== undefined && Date.now() - running > timing.sshMs;
+      if (sshError !== undefined && (sshGivenUp || Date.now() > deadline)) {
+        throw fail(`The Vast.ai machine runs but did not answer over SSH${sshError}`, "timeout", id);
       }
+      if (Date.now() > deadline) throw fail("The Vast.ai machine did not start in time", "timeout", id);
       await sleep(timing.pollMs);
     }
   }

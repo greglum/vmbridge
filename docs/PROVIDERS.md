@@ -260,7 +260,7 @@ An earlier Railway run (2026-11-21, small size, no agent turn) took 57.2 s to th
 | VM `vcs.refreshStatus` | 561 | 1068 |
 | Asleep: `vcs.refreshStatus` from VM Bridge's copy | 0.6 | 19.2 |
 
-Found live: right after a start, Vast.ai still reports the stopped container's `exited` for up to a minute, so a wake waits through it. A data folder with a long path, such as one under macOS's temporary folder, is too long for SSH's shared connection socket, so there each command opens its own connection.
+Found live: right after a start, Vast.ai still reports the stopped container's `exited` for up to a minute, so a wake waits through it. A data folder with a long path, such as one under macOS's temporary folder, is too long for SSH's shared connection socket, so there each command opens its own connection. On one RTX 4090 host, sshd refused every key with "bad ownership or modes for file /root/.ssh/authorized_keys": the VM's start script now sets those files' owner and mode, and a VM whose SSH still refuses VM Bridge 3 minutes after it runs is deleted and the next offer rented. The script's fix has not been seen working on that host yet, as it was not for rent again.
 
 ## Not supported
 

@@ -140,6 +140,30 @@ describe("Vast.ai instances", () => {
     expect(calls.some((call) => call.method === "POST" && call.path === "/v0/ssh/")).toBe(false);
   });
 
+  test("a machine that runs but never takes the key is given up well before the boot deadline, and the next offer is rented", async () => {
+    let rented = 0;
+    const { calls, fetch } = fakeApi((call) => {
+      if (call.path === "/v0/bundles/") return { json: offers };
+      if (call.path.startsWith("/v0/asks/")) return { json: { success: true, new_contract: 7 + rented++ } };
+      if (call.path === "/v0/instances/7/" && call.method === "GET") return { json: { instances: instance("running") } };
+      if (call.path === "/v0/instances/8/" && call.method === "GET") return { json: { instances: { ...instance("running"), id: 8 } } };
+      return undefined;
+    });
+    // Host 7 has sshd refusing every key, as on hosts where the key file's owner or mode is wrong.
+    const transport: Transport = {
+      ...recordingTransport().transport,
+      run: async (id) => (id === "7" ? { exitCode: 255, stdout: new Uint8Array(), stderr: "root@203.0.113.5: Permission denied (publickey).\n" } : { exitCode: 0, stdout: new Uint8Array(), stderr: "" }),
+    };
+    const provider = vast({ apiKey: "vast_secret", fetch, transport, publicKey, timing: { ...timing, bootMs: 60_000, sshMs: 50 } });
+
+    const started = Date.now();
+    const info = await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } });
+
+    expect(info.id).toBe("8");
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(calls.some((call) => call.method === "DELETE" && call.path === "/v0/instances/7/")).toBe(true);
+  });
+
   test("lists only the instances VM Bridge made with these labels, and finds one by its key", async () => {
     const { calls, fetch } = fakeApi((call) => {
       if (call.path !== "/v1/instances/") return undefined;
