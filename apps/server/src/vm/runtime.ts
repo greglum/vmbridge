@@ -255,10 +255,24 @@ installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').vers
 # Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
 { t3 --version >/dev/null || t3 --version >/dev/null; } &
 t3_pid=$!
-agents=()
-command -v codex >/dev/null || agents+=(@openai/codex)
-command -v claude >/dev/null || agents+=(@anthropic-ai/claude-code)
-[ \${#agents[@]} -eq 0 ] || npm_install "\${agents[@]}"
+# An agent CLI counts only if it runs: when the download of a package's native binary fails, npm leaves the package
+# without it and reports success. One that does not run is installed again, once, after removing what npm left.
+agents_to_install() {
+  agents=()
+  codex --version >/dev/null 2>&1 || agents+=(@openai/codex)
+  claude --version >/dev/null 2>&1 || agents+=(@anthropic-ai/claude-code)
+}
+agents_to_install
+if [ \${#agents[@]} -gt 0 ]; then
+  npm_install "\${agents[@]}"
+  agents_to_install
+  if [ \${#agents[@]} -gt 0 ]; then
+    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/$package"; done
+    npm_install "\${agents[@]}"
+    agents_to_install
+    [ \${#agents[@]} -eq 0 ] || { echo "\${agents[*]} installed but does not run, twice. Setup will try again on the next connect." >&2; exit 1; }
+  fi
+fi
 mkdir -p "$root/codex" "$root/claude"
 wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
