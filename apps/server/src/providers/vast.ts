@@ -78,6 +78,38 @@ setsid nohup bash /root/vmbridge-idle.sh >/dev/null 2>&1 < /dev/null &`;
 /** Hosts set an end date on each offer, when they may take the machine back. VM Bridge skips offers ending sooner. */
 const leastDurationS = 14 * 86_400;
 
+/**
+ * Machines whose rented container failed to start or never let VM Bridge in over SSH, by Vast.ai machine ID, with
+ * when to try them again. The cheapest offer is often the same broken machine, so without this every new VM would
+ * rent it first and lose minutes to it. Kept for this process only, across drivers, so changing a setting keeps it.
+ */
+const failedMachines = new Map<number, number>();
+const failedMachineMs = 24 * 60 * 60_000;
+const failedMachineLimit = 200;
+
+/** Machines to leave out of the search now. */
+export function skippedMachines(now = Date.now()) {
+  for (const [machine, until] of failedMachines) if (until <= now) failedMachines.delete(machine);
+  return [...failedMachines.keys()];
+}
+
+/** Leaves `machine` out of searches for a day. */
+export function skipMachine(machine: number, now = Date.now()) {
+  failedMachines.delete(machine);
+  failedMachines.set(machine, now + failedMachineMs);
+  // The oldest go first: a Map keeps insertion order.
+  while (failedMachines.size > failedMachineLimit) failedMachines.delete(failedMachines.keys().next().value!);
+}
+
+/** The highest price per hour a setting allows, or undefined for none. Throws a readable error for a value that is not a price. */
+export function maxPrice(value: string | undefined) {
+  const text = value?.trim().replace(/^\$/, "");
+  if (!text) return undefined;
+  const price = Number(text);
+  if (!Number.isFinite(price) || price <= 0) throw fail(`The Vast.ai max price per hour must be a number of dollars, such as 0.50, not "${value}".`, "invalid_argument");
+  return price;
+}
+
 interface Instance {
   id: number;
   label: string | null;
@@ -94,6 +126,7 @@ interface Instance {
 
 interface Offer {
   id: number;
+  machine_id?: number;
   gpu_name: string;
   dph_total: number;
 }
@@ -102,6 +135,8 @@ export interface VastOptions {
   apiKey: string;
   /** A choice from the GPU field, or empty for the cheapest. */
   gpu?: string;
+  /** The max price per hour field, in dollars. Empty: no limit. */
+  maxPrice?: string;
   /** For tests. Default: the global `fetch`. */
   fetch?: Fetch;
   /** For tests. Default: SSH (vast-ssh.ts). */
@@ -331,6 +366,8 @@ export function vast(options: VastOptions): VastProvider {
 
   async function offers(size: VmSize) {
     const { cores, ramMb, diskGb } = vastSizes[size];
+    const highest = maxPrice(options.maxPrice);
+    const skipped = skippedMachines();
     const { offers: found } = await json<{ offers: Offer[] }>("POST", "/v0/bundles/", undefined, {
       verified: { eq: true },
       external: { eq: false },
@@ -340,18 +377,24 @@ export function vast(options: VastOptions): VastProvider {
       // SSH straight to the host, which Vast.ai calls faster and more reliable than its proxy.
       direct_port_count: { gte: 1 },
       disk_space: { gte: diskGb },
-      inet_down: { gte: 200 },
+      // Each new VM downloads its image, Node, T3 and the agents, so a slow line makes it slow to start.
+      inet_down: { gte: 500 },
       reliability2: { gte: 0.97 },
       cpu_cores_effective: { gte: cores },
       cpu_ram: { gte: ramMb },
       duration: { gte: leastDurationS },
       ...(gpuNames.length ? { gpu_name: { in: gpuNames } } : {}),
+      ...(highest !== undefined ? { dph_total: { lte: highest } } : {}),
+      ...(skipped.length ? { machine_id: { notin: skipped } } : {}),
       order: [["dph_total", "asc"]],
       type: "on-demand",
       allocated_storage: diskGb,
       limit: 5,
     });
-    if (!found.length) throw fail("Vast.ai has no machine for this size right now. Try another size or GPU, or try again later.", "quota");
+    if (!found.length) {
+      const price = highest !== undefined ? ` under $${highest} an hour` : "";
+      throw fail(`Vast.ai has no machine for this size${price} right now. Try another size or GPU${price ? ", a higher max price" : ""}, or try again later.`, "quota");
+    }
     return found;
   }
 
@@ -407,6 +450,8 @@ export function vast(options: VastOptions): VastProvider {
         return info(ready, labels);
       } catch (error) {
         lastError = error;
+        // The machine rented but would not start or let VM Bridge in: the next VM should not rent it again.
+        if (offer.machine_id !== undefined) skipMachine(offer.machine_id);
         await destroy(id).catch(() => {});
       }
     }
@@ -573,6 +618,14 @@ export const vastProvider: ProviderDefinition = {
       required: false,
       options: Object.keys(gpuModels).map((value) => ({ value, label: value || "Cheapest available" })),
     },
+    {
+      key: "maxPrice",
+      label: "Max price per hour",
+      kind: "text",
+      required: false,
+      placeholder: "0.50",
+      help: "In dollars, for the whole machine. VM Bridge rents nothing that costs more. Empty: no limit.",
+    },
   ],
   features: {
     // A stopped container keeps its disk. Memory and processes go, and T3 starts again on wake.
@@ -588,7 +641,7 @@ export const vastProvider: ProviderDefinition = {
   defaultSize: "small",
 
   open(config) {
-    const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu });
+    const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu, maxPrice: config.values.maxPrice });
     return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), verify: provider.verify };
   },
 };

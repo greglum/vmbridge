@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
-import { parseLabel, sshTarget, vast } from "../src/providers/vast.ts";
+import { maxPrice, parseLabel, skipMachine, skippedMachines, sshTarget, vast } from "../src/providers/vast.ts";
 import type { RunOptions, RunResult, Transport } from "../src/providers/vast-ssh.ts";
 
 interface Call {
@@ -219,6 +219,57 @@ describe("Vast.ai instances", () => {
     expect(sshTarget(instance("running") as never)).toEqual({ host: "203.0.113.5", port: 40022 });
     expect(sshTarget(instance("running", { ports: null }) as never)).toEqual({ host: "ssh4.vast.ai", port: 31000 });
     expect(parseLabel("vmbridge:not json")).toBeNull();
+  });
+});
+
+describe("Vast.ai offer search", () => {
+  test("a machine that failed to start is left out of the next VM's search", async () => {
+    let rented = 0;
+    const searches: Record<string, unknown>[] = [];
+    const { fetch } = fakeApi((call) => {
+      if (call.path === "/v0/ssh/" && call.method === "GET") return { json: [{ id: 1, public_key: "ssh-ed25519 AAAAvmbridge vmbridge" }] };
+      if (call.path === "/v0/bundles/") {
+        searches.push(call.body as Record<string, unknown>);
+        return { json: { offers: [{ id: 201, machine_id: 9001, gpu_name: "GTX 1070", dph_total: 0.058 }, { id: 202, machine_id: 9002, gpu_name: "GTX 1660 S", dph_total: 0.067 }] } };
+      }
+      if (call.path.startsWith("/v0/asks/")) return { json: { success: true, new_contract: 7 + rented++ } };
+      // The first machine's container stops while starting; every later one runs.
+      if (call.path === "/v0/instances/7/" && call.method === "GET") return { json: { instances: instance("exited") } };
+      const id = Number(call.path.split("/")[3]);
+      if (call.method === "GET" && id > 7) return { json: { instances: { ...instance("running"), id } } };
+      return undefined;
+    });
+    const provider = vast({ apiKey: "vast_secret", fetch, transport: recordingTransport().transport, publicKey, timing });
+
+    await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } });
+    await provider.create({ key: "vm-2", size: "small", labels: { vmbridge: "b1" } });
+
+    expect((searches[1]!.machine_id as { notin: number[] }).notin).toContain(9001);
+    expect((searches[1]!.machine_id as { notin: number[] }).notin).not.toContain(9002);
+  });
+
+  test("a skipped machine is searched again after a day", () => {
+    skipMachine(424242, 0);
+    expect(skippedMachines(1_000)).toContain(424242);
+    expect(skippedMachines(24 * 60 * 60_000 + 1)).not.toContain(424242);
+  });
+
+  test("the max price setting caps the search, and asks for faster networks", async () => {
+    const { calls, fetch } = fakeApi((call) => (call.path === "/v0/bundles/" ? { json: { offers: [] } } : call.path === "/v0/ssh/" ? { json: [] } : undefined));
+    const provider = vast({ apiKey: "vast_secret", maxPrice: "$0.50", fetch, transport: recordingTransport().transport, publicKey, timing });
+
+    const error = (await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } }).catch((caught: unknown) => caught)) as SandboxError;
+
+    expect(calls.find((call) => call.path === "/v0/bundles/")!.body).toMatchObject({ dph_total: { lte: 0.5 }, inet_down: { gte: 500 } });
+    expect(error.code).toBe("quota");
+    expect(error.message).toContain("under $0.5 an hour");
+  });
+
+  test("a max price that is not a price is refused with a reason, and an empty one sets no limit", () => {
+    expect(maxPrice("")).toBeUndefined();
+    expect(maxPrice(" 1.25 ")).toBe(1.25);
+    expect(() => maxPrice("cheap")).toThrow("must be a number of dollars");
+    expect(() => maxPrice("0")).toThrow("must be a number of dollars");
   });
 });
 
