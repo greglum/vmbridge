@@ -68,8 +68,27 @@ export function useLive() {
     let cancelled = false;
     let streaming = false;
     // Cloudflare's quick tunnels hold event streams back, so until the stream delivers, read the same data every few seconds.
-    const loadTraffic = (onlyWhileWaiting: boolean) =>
-      void api<TrafficEvent[]>("/traffic").then((recent) => !cancelled && !(onlyWhileWaiting && streaming) && setTraffic(trimTraffic(recent)), () => {});
+    // Stream events that arrive while the traffic list loads, which the list may have been read before.
+    let arrived: TrafficEvent[] | undefined;
+    let loads = 0;
+    const loadTraffic = (onlyWhileWaiting: boolean) => {
+      const load = ++loads;
+      arrived = [];
+      void api<TrafficEvent[]>("/traffic").then(
+        (recent) => {
+          // Only the latest load counts: an earlier one read an older list.
+          if (cancelled || load !== loads) return;
+          const during = arrived ?? [];
+          arrived = undefined;
+          if (onlyWhileWaiting && streaming) return;
+          const last = recent.at(-1)?.id ?? 0;
+          setTraffic(trimTraffic([...recent, ...during.filter((event) => event.id > last)]));
+        },
+        () => {
+          if (load === loads) arrived = undefined;
+        },
+      );
+    };
     const loadOverview = () => void api<Overview>("/overview").then((next) => !cancelled && !streaming && setOverview(next), () => {});
     loadTraffic(false);
     loadOverview();
@@ -85,10 +104,11 @@ export function useLive() {
       const stream = new EventSource("/admin/api/events");
       source = stream;
       stream.onopen = () => {
-        failures = 0;
         setOnline(true);
-        // The stream starts with the overview. Requests made while it was down come from the traffic list.
-        if (opens++ > 0) loadTraffic(false);
+        // The stream starts with the overview. Requests made while it was down, or before a first stream that took
+        // several tries, come from the traffic list.
+        if (opens++ > 0 || failures > 0) loadTraffic(false);
+        failures = 0;
       };
       stream.onerror = () => {
         setOnline(false);
@@ -96,21 +116,27 @@ export function useLive() {
         // the tunnel's while VM Bridge restarts. Then open a new stream, waiting longer after each failure.
         if (stream.readyState !== EventSource.CLOSED) return;
         const delay = retryDelaysMs[Math.min(failures++, retryDelaysMs.length - 1)];
-        const reconnect = () => {
-          if (!cancelled) retry = setTimeout(connect, delay);
-        };
-        // It can also mean the session ended, such as after a password change elsewhere.
-        void api<{ authenticated: boolean }>("/auth").then((auth) => {
-          if (auth.authenticated) reconnect();
-          else for (const listener of loggedOut) listener();
-        }, reconnect);
+        if (!cancelled) retry = setTimeout(connect, delay);
+        // It can also mean the session ended, such as after a password change elsewhere. Checked beside the retry, so
+        // a check that never answers cannot hold the retry up.
+        void api<{ authenticated: boolean }>("/auth").then(
+          (auth) => {
+            if (auth.authenticated) return;
+            clearTimeout(retry);
+            for (const listener of loggedOut) listener();
+          },
+          () => {},
+        );
       };
       stream.onmessage = (event) => {
         streaming = true;
         clearInterval(polling);
         const live = JSON.parse(event.data as string) as LiveMessage;
         if (live.type === "overview") setOverview(live.overview);
-        else setTraffic((current) => trimTraffic([...current, live.event]));
+        else {
+          arrived?.push(live.event);
+          setTraffic((current) => trimTraffic([...current, live.event]));
+        }
       };
     };
     connect();
