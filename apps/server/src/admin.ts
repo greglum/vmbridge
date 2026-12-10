@@ -13,20 +13,25 @@ import {
   type VmInfo,
   type VmSize,
   type BridgeUpdate,
+  type OpenCodeConnection,
+  type BoatOutcome,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected } from "./github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
 import { message, providerValues, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
+import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
+import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
-import { isWorking, str } from "./gateway/types.ts";
+import { str, threadActivity } from "./gateway/types.ts";
+import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { hasScreen, providers } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
@@ -37,8 +42,9 @@ import type { Usage } from "./usage.ts";
 import type { Budget } from "./budget.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
+import { describeOpenCodeSessions, type OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import type { Stats } from "./vm/stats.ts";
-import type { Watch } from "./watch/watch.ts";
+import { addressPreference, type Watch } from "./watch/watch.ts";
 
 /**
  * Where VM Bridge is reached, and the settings for it. Bun's covers loopback, Tailscale, the local network and
@@ -71,13 +77,17 @@ export interface AdminDeps {
   secrets: Secrets;
   store: Store;
   fleet: Fleet;
+  boat: BoatSignIn;
   hub: Hub;
   traffic: Traffic;
   clients: Clients;
   auth: DashboardAuth;
   gateway: T3Gateway;
+  opencode: OpenCodeGateway;
   agents: AgentAuth;
   stats: Stats;
+  openCodeSessions: OpenCodeSessions;
+  pullRequests: PullRequests;
   skills: Skills;
   usage: Usage;
   budget: Budget;
@@ -126,7 +136,8 @@ function timeRange(request: Request) {
 
 /**
  * The dashboard's API under /admin/api. Every route except login and first password setup needs the dashboard cookie.
- * Secret values go in and never come out: responses only say whether each one is set.
+ * Secret values go in and never come out: responses only say whether each one is set. The exceptions are credentials
+ * VM Bridge makes for clients to copy, such as pairing links and OpenCode passwords.
  */
 export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
@@ -162,6 +173,9 @@ export class Admin {
         if (!cookie) return json({ error: "This setup link does not work. Open the link printed in the terminal where VM Bridge is running." }, 401);
         return loggedIn(cookie);
       }
+      // Before the session check: Boat's page sends the browser here from another site, which never brings the
+      // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
+      if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
       return await this.route(request, path, address);
     } catch (error) {
@@ -263,6 +277,26 @@ export class Admin {
       if (!file) return json({ error: "This project has no logo." }, 404);
       return new Response(file, { headers: keptIconHeaders(file.type) });
     }
+    // A project's OpenCode address and password, made the first time, and a new pairing code for a QR code. `renew`
+    // makes a new password and ends the connections and pairing codes that used the old one.
+    if (section === "projects" && id && action === "opencode" && method === "POST") {
+      if (!store.project(id)) return json({ error: "Not found." }, 404);
+      const renew = (await body(request)).renew === true;
+      let password = store.openCodePassword(id);
+      if (!password || renew) {
+        password = newToken();
+        store.setOpenCodePassword(id, password);
+        if (renew) this.deps.opencode.disconnect(id);
+      }
+      const { addresses } = await this.deps.network.info(request);
+      const urls = addresses.map((address) => ({ ...address, url: `${address.url}${openCodePrefix}${id}` }));
+      // OpenCode's phone app takes only an address without a path, so the QR code carries VM Bridge's own: the code says
+      // which project, and the password it trades for routes each request after. A phone cannot reach this machine's
+      // loopback address. The one most devices can reach goes first, as clients keep it.
+      const reachable = addressPreference.flatMap((kind) => (kind === "local" ? [] : addresses.filter((address) => address.kind === kind)));
+      const pairing = reachable.length > 0 ? { ...this.deps.opencode.pairingCode(id), urls: reachable.map((address) => address.url) } : null;
+      return json({ urls, password, pairing } satisfies OpenCodeConnection);
+    }
     if (section === "network" && id && !action && method === "POST") {
       const changed = await this.deps.network.change(id, await body(request));
       return changed ? json(changed) : json({ error: "Not found." }, 404);
@@ -315,17 +349,24 @@ export class Admin {
         return json(await fleet.driver(id).options(field));
       }
       if (action === "add" && method === "POST") {
-        await fleet.driver(id).verify();
-        const added = settings.get("providers");
-        if (!added.includes(id)) {
-          settings.set("providers", [...added, id]);
-          // No VM is created there until it is built, so the first one already starts from it.
-          fleet.prepareBase(id);
-        }
-        // The first provider added becomes the default.
-        if (!settings.get("defaultProvider")) settings.set("defaultProvider", id);
-        this.providersChanged();
+        await this.addProvider(id);
         return json(this.providerInfo(id));
+      }
+      if (id === "boat" && action === "connect" && method === "POST") {
+        const back = (await body(request)).back;
+        // Checked after the URL parser has resolved it, as the redirect back will be: `/dashboard/..//x` is `//x`.
+        const resolved = typeof back === "string" ? new URL(back, "http://bridge") : null;
+        if (!resolved || resolved.origin !== "http://bridge" || !/^\/dashboard(\/|$)/.test(resolved.pathname)) {
+          throw new BadRequest("Say which dashboard page to come back to.");
+        }
+        // The address the browser uses, which sameOrigin checked against the host. Boat's page sends it back there.
+        const origin = request.headers.get("origin") ?? new URL(request.url).origin;
+        return json({ url: await this.deps.boat.start(origin, `${resolved.pathname}${resolved.search}`) });
+      }
+      if (id === "boat" && action === "disconnect" && method === "POST") {
+        const revoked = await this.deps.boat.disconnect();
+        this.signInChanged(id);
+        return json({ provider: this.providerInfo(id), revoked });
       }
       if (action === "setup" && method === "POST") {
         if (!settings.get("providers").includes(id)) throw new BadRequest(`Add ${definition.label} first.`);
@@ -347,6 +388,11 @@ export class Admin {
           this.deps.traffic.record({ kind: "provider", operation: "remove provider", provider: id, status: "error", reason: message(error) }),
         );
         if (settings.get("defaultProvider") === id) settings.set("defaultProvider", remaining[0] ?? null);
+        // A removed provider's sign-in is not kept alive on Boat by the daily refresh.
+        if (id === "boat" && this.deps.boat.status().connected) {
+          await this.deps.boat.disconnect();
+          this.signInChanged(id);
+        }
         this.providersChanged();
         return json(this.providerInfo(id));
       }
@@ -636,6 +682,8 @@ export class Admin {
       .filter((field) => field.kind === "secret" && secrets.has(`provider.${id}.${field.key}`))
       .map((field) => field.key);
     const all = providerValues(settings, secrets, id);
+    // Boat is the only provider with a sign-in.
+    const signIn = definition.signIn ? this.deps.boat.status() : null;
     return {
       id,
       label: definition.label,
@@ -646,12 +694,74 @@ export class Admin {
       defaultSize: definition.defaultSize,
       values,
       secretsSet,
-      configured: definition.fields.every((field) => !field.required || Boolean(all[field.key])),
+      configured: Boolean(signIn?.connected) || definition.fields.every((field) => !field.required || Boolean(all[field.key])),
       added: settings.get("providers").includes(id),
       isDefault: settings.get("defaultProvider") === id,
       setup: this.deps.fleet.setup(id),
       problem: problems.providers.get(id) ?? null,
+      signIn,
     };
+  }
+
+  /** Checks the provider's credentials, then adds it. The first provider added becomes the default. */
+  private async addProvider(id: ProviderId) {
+    const { fleet, settings } = this.deps;
+    await fleet.driver(id).verify();
+    const added = settings.get("providers");
+    if (!added.includes(id)) {
+      settings.set("providers", [...added, id]);
+      // No VM is created there until it is built, so the first one already starts from it.
+      fleet.prepareBase(id);
+    }
+    if (!settings.get("defaultProvider")) settings.set("defaultProvider", id);
+    this.providersChanged();
+  }
+
+  /** A new connection, like a new key, tries a failed setup again and rechecks the provider. */
+  private signInChanged(id: ProviderId) {
+    const { fleet, settings } = this.deps;
+    if (settings.get("providers").includes(id)) {
+      fleet.prepareBase(id, true);
+      void fleet.reconcile(id);
+    }
+    this.providersChanged();
+  }
+
+  /**
+   * Where Boat's page sends the browser after the person chose (through VM Bridge's website, see BoatSignIn). Goes
+   * back to the dashboard page the connect started on, adding Boat when it is not added yet, with `boat=` and how it
+   * ended. Details go to the traffic log, not the address.
+   */
+  private async boatCallback(request: Request): Promise<Response> {
+    const go = (back: string, outcome: BoatOutcome) => {
+      const url = new URL(back, "http://bridge");
+      url.searchParams.set("boat", outcome);
+      return new Response(null, { status: 303, headers: { location: `${url.pathname}${url.search}`, "referrer-policy": "no-referrer", "cache-control": "no-store" } });
+    };
+    let back: string;
+    try {
+      back = await this.deps.boat.finish(new URL(request.url).searchParams);
+    } catch (error) {
+      if (error instanceof BoatSignInError && error.unmatched) {
+        // Anyone can send these, and they change nothing, so they never flag Boat in the dashboard.
+        this.deps.traffic.refused({ path: "Boat sign-in callback", reason: error.message });
+        return go("/dashboard?view=accounts&tab=provider", error.outcome);
+      }
+      this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "error", reason: message(error) });
+      return go("/dashboard?view=accounts&tab=provider", error instanceof BoatSignInError ? error.outcome : "failed");
+    }
+    // Puts right an earlier failed connect, which would otherwise flag Boat for a day.
+    this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "ok" });
+    this.signInChanged("boat");
+    if (!this.deps.settings.get("providers").includes("boat")) {
+      try {
+        await this.addProvider("boat");
+      } catch (error) {
+        this.deps.traffic.record({ kind: "provider", operation: "add provider", provider: "boat", status: "error", reason: message(error) });
+        return go(back, "not-added");
+      }
+    }
+    return go(back, "connected");
   }
 
   private providersChanged() {
@@ -677,11 +787,24 @@ export class Admin {
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
+    // A session's pull request, from its branch. The project's own branch is where pull requests go, so it is not asked.
+    const pullRequestOf = (projectId: string | null, branch: string | null | undefined) => {
+      const project = projects.find((entry) => entry.id === projectId);
+      const github = project && githubName(project.url);
+      if (!github || !branch || branch === "HEAD" || branch === project.branch) return null;
+      return this.deps.pullRequests.get(github, branch);
+    };
     const vms = store
       .vms()
       .filter((vm) => vm.state !== "gone")
       .map((vm): VmInfo => {
-        const idle = vm.state === "ready" && !fleet.leased(vm.id);
+        const openCodeSessions = describeOpenCodeSessions(this.deps.openCodeSessions.get(vm.id), vm.id, store).map((session) => ({
+          ...session,
+          pullRequest: pullRequestOf(session.projectId, session.branch),
+        }));
+        // The hub marks a VM busy from T3's threads only. A running OpenCode session shows the same.
+        const openCodeWorking = openCodeSessions.some((session) => session.activity.state === "working");
+        const idle = vm.state === "ready" && !openCodeWorking && !fleet.leased(vm.id);
         return {
           id: vm.id,
           name: vm.name,
@@ -690,7 +813,7 @@ export class Admin {
           sandboxId: vm.sandboxId,
           size: vm.size,
           sizeLabel: providers[vm.provider].sizes[vm.size],
-          state: vm.state,
+          state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
           createdAt: vm.createdAt,
           lastActivityAt: vm.lastActivityAt,
@@ -711,11 +834,12 @@ export class Admin {
               projectId: typeof thread.projectId === "string" ? thread.projectId : null,
               model: str(listed?.name) ?? slug,
               agent: driver ? { kind: agentKind(driver), name: report?.displayName ?? agentName(driver) } : null,
-              status: String(thread.status ?? "idle"),
-              working: isWorking(thread),
+              activity: threadActivity(thread),
               updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : null,
+              pullRequest: pullRequestOf(str(thread.projectId) ?? null, str(thread.branch)),
             };
           }),
+          openCodeSessions,
           t3Version: vm.t3Version,
           updatePending: fleet.behind(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,

@@ -50,7 +50,7 @@ Limitation.
 
 **Why it matters.** For one server this is fine. For a bridge, every request must be routed to the VM that owns it, so routing has to be reverse engineered from payload contents, including a scan of every cached shell to find which VM owns a `runId`.
 
-**What VM Bridge does.** `Hub.targets` walks the whole payload looking for thread IDs, project IDs, path-like keys and run IDs (`apps/server/src/gateway/hub.ts:515`); `Hub.route` refuses requests that name zero or several VMs (`apps/server/src/gateway/hub.ts:549`). `filesystem.getMetadata` is split into one call per path (`apps/server/src/gateway/rpc.ts:281`).
+**What VM Bridge does.** `Hub.targets` walks the whole payload looking for thread IDs, project IDs, path-like keys and run IDs (`apps/server/src/gateway/hub.ts:909`). `Hub.route` sends a request that names a thread or a path on a VM to that VM, and one that names only a project to the project's primary VM, since a project can be on several VMs and a VM can hold several projects. It refuses requests that name no VM or several (`apps/server/src/gateway/hub.ts:943`). `filesystem.getMetadata` is split into one call per path (`apps/server/src/gateway/rpc.ts:405`).
 
 **Suggested change.** Include `projectId` or `threadId` on every request that acts on a project or thread, even when the server could work it out from a path.
 
@@ -100,7 +100,7 @@ Limitation.
 
 **Why it matters.** A bridge must take one VM's config, then remove or replace the parts that describe that VM or its credentials, and set each flag to what the bridge itself supports. Every new config field is a new decision, and a missed one can leak a VM's details to the client.
 
-**What VM Bridge does.** `Hub.config` copies the first VM's config, replaces `environment`, `auth`, `providers` and `providerInstances`, empties `secretProviders`, `usageLimitSources` and `textGenerators`, deletes `directEndpoints`, and sets `shellResumeCompletionMarker`, `shellThreadFamilies`, `shellOlderSettled` and `threadSnapshotPagination` itself (`apps/server/src/gateway/hub.ts:312`).
+**What VM Bridge does.** `Hub.config` copies the first VM's config, replaces `environment`, `auth`, `providers` and `providerInstances`, empties `secretProviders`, `usageLimitSources` and `textGenerators`, deletes `directEndpoints`, and sets `shellResumeCompletionMarker`, `shellThreadFamilies`, `shellOlderSettled` and `threadSnapshotPagination` itself (`apps/server/src/gateway/hub.ts:312`). It also lays its own saved state over the copy: keyboard shortcuts saved from T3 (`apps/server/src/gateway/keybindings.ts`) over the VM's defaults, and the settings in `fleetSettingKeys` (`apps/server/src/gateway/fleet-settings.ts`), which it also sets on every VM. That is what lets it grant `settings:write`: one scope covers every settings write, so the gateway refuses the settings it can't save by name rather than leaving all of them read-only.
 
 **Suggested change.** Split config into environment-level settings and capabilities versus host details, and keep each capability flag in one place.
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -29,8 +29,9 @@ function vm() {
   const apply = (skills: { name: string; files?: SkillFile[] }[], instructions: Partial<Record<InstructionsState[number]["agent"], string>> = {}) => {
     const withHashes = skills.map((skill) => ({ ...skill, hash: skillHash(skill.files ?? []) }));
     const files = Object.entries(instructions).map(([agent, text]) => ({ agent, text, hash: instructionHash(text) }));
-    writeFileSync(join(root, "skills-incoming.json"), JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files }));
-    const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root], { env });
+    const incoming = join(root, `skills-incoming-${crypto.randomUUID()}.json`);
+    writeFileSync(incoming, JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files }));
+    const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, incoming], { env });
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   };
   /** The VM as `syncSkills` sees it: VM Bridge's folder is `root`, and commands run the script with Bun. */
@@ -42,8 +43,12 @@ function vm() {
         for (const [path, text] of Object.entries(files)) writeFileSync(local(path), text);
       },
     },
-    run: async () => {
-      const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root], { env });
+    run: async (command: string) => {
+      if (command.startsWith("rm -f ")) {
+        for (const path of command.slice(6).split(" ")) rmSync(local(path), { force: true });
+        return { ok: true, exitCode: 0, stdout: "", output: "" };
+      }
+      const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, local(command.split(" ").at(-1)!)], { env });
       return { ok: result.exitCode === 0, exitCode: result.exitCode, stdout: result.stdout.toString(), output: result.stderr.toString() };
     },
   } as unknown as Box;
@@ -96,8 +101,18 @@ describe("the skills script on a VM", () => {
 
   test("refuses a file outside the skill's folder", () => {
     const { root, apply } = vm();
-    expect(() => apply([{ name: "evil", files: [file("../../escape", "x")] }])).toThrow("Unsafe path");
+    expect(() => apply([{ name: "evil", files: [file("SKILL.md", "x"), file("../../escape", "x")] }])).toThrow("Unsafe path");
     expect(existsSync(join(root, "escape"))).toBe(false);
+    // Its staging folder goes too, as each try makes a new one.
+    expect(readdirSync(join(root, "skills"))).toEqual([]);
+  });
+
+  test("a sync that fails leaves no incoming bundle behind", async () => {
+    const { root, box } = vm();
+    const evil = [file("../../escape", "x")];
+    const state = { fingerprint: "f1", skills: [{ name: "evil", hash: skillHash(evil) }], instructions: [] };
+    await expect(syncSkills(box, state, () => evil)).rejects.toThrow("Unsafe path");
+    expect(readdirSync(root).filter((name) => name.startsWith("skills-incoming"))).toEqual([]);
   });
 });
 
