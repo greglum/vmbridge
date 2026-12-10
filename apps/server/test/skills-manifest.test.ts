@@ -31,8 +31,11 @@ function fakeVm() {
         for (const [path, text] of Object.entries(files)) writeFileSync(local(path), text);
       },
     },
-    run: async () => {
-      const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root], { env });
+    run: async (command: string) => {
+      // The script reads the incoming file named last on its command line (a new name on each sync).
+      const incoming = command.match(/skills\.mjs \S+ (\S+)/)?.[1];
+      if (!incoming) return { ok: true, exitCode: 0, output: "" };
+      const result = Bun.spawnSync([process.execPath, join(root, "skills.mjs"), root, local(incoming)], { env });
       return { ok: result.exitCode === 0, exitCode: result.exitCode, output: result.stdout.toString() + result.stderr.toString() };
     },
   } as unknown as Box;
