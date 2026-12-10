@@ -38,6 +38,17 @@ describe("environment variables", () => {
     }
   });
 
+  test("agents are told they run in a sandbox, so Claude Code can skip its prompts on providers that only give root", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-env-"));
+    try {
+      const file = join(dir, "env");
+      writeFileSync(file, await envFile({}));
+      expect(Bun.spawnSync(["bash", "-c", `. ${file} && bash -c 'printf %s "$IS_SANDBOX"'`]).stdout.toString()).toBe("1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("names VM Bridge sets, or that would break shells and agents, are refused", () => {
     for (const name of ["PATH", "HOME", "SHELL", "IFS", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_TOKEN", "GITHUB_TOKEN", "GIT_TERMINAL_PROMPT", "ANTHROPIC_API_KEY", "T3CODE_HOME", "T3CODE_ANYTHING", "VMBRIDGE_CREDENTIALS", "LD_PRELOAD"]) {
       expect(envNameProblem(name)).toContain("reserved");

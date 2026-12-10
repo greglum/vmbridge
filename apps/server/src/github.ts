@@ -1,13 +1,26 @@
-import type { GitHubAccount } from "@vmbridge/contracts";
+import type { GitHubAccount, PullRequest, PullRequestStatus } from "@vmbridge/contracts";
 
 export class GitHubRejected extends Error {}
+
+/**
+ * Headers for GitHub's REST API. GitHub answers 403 to a request with no User-Agent, and only some runtimes add one:
+ * Bun does, Cloudflare Workers do not.
+ */
+export function githubHeaders(token?: string): Record<string, string> {
+  return {
+    accept: "application/vnd.github+json",
+    "user-agent": "vmbridge",
+    "x-github-api-version": "2022-11-28",
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
+}
 
 /** Reads the account a personal access token belongs to, with the token's scopes and expiry. */
 export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> {
   let response: Response;
   try {
     response = await fetch("https://api.github.com/user", {
-      headers: { accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
+      headers: githubHeaders(token),
       signal: AbortSignal.timeout(10_000),
     });
   } catch {
@@ -38,11 +51,106 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
 /** `owner/name` of repositories the token can reach, most recently pushed first. */
 export async function fetchGitHubRepos(token: string): Promise<string[]> {
   const response = await fetch("https://api.github.com/user/repos?per_page=100&sort=pushed", {
-    headers: { accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
+    headers: githubHeaders(token),
     signal: AbortSignal.timeout(10_000),
   }).catch(() => {
     throw new GitHubRejected("Could not reach GitHub.");
   });
   if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status}.`);
   return ((await response.json()) as { full_name: string }[]).map((repo) => repo.full_name);
+}
+
+/**
+ * The pull request from `branch` of `repository` (`owner/name`), the newest when there were several, or null when it
+ * has none or GitHub did not answer in time.
+ */
+export async function fetchPullRequest(repository: string, branch: string, token?: string): Promise<PullRequest | null> {
+  const owner = repository.split("/")[0];
+  const query = new URLSearchParams({ head: `${owner}:${branch}`, state: "all", per_page: "1" });
+  const response = await fetch(`https://api.github.com/repos/${repository}/pulls?${query}`, {
+    headers: githubHeaders(token),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
+  if (!response?.ok) return null;
+  const [pull] = (await response.json().catch(() => [])) as { number: number; html_url: string; state: string; draft?: boolean; merged_at: string | null }[];
+  if (!pull) return null;
+  const state = pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : pull.draft ? "draft" : "open";
+  return { number: pull.number, url: pull.html_url, state };
+}
+
+const checksQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewDecision
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    }
+  }
+}`;
+
+const checksByState: Record<string, PullRequestStatus["checks"]> = { SUCCESS: "passing", FAILURE: "failing", ERROR: "failing", PENDING: "running", EXPECTED: "running" };
+const reviewByDecision: Record<string, PullRequestStatus["review"]> = {
+  APPROVED: "approved",
+  CHANGES_REQUESTED: "changes requested",
+  REVIEW_REQUIRED: "review required",
+};
+
+/**
+ * `fetchPullRequest` with the last commit's checks and the review decision. Those come from GitHub's GraphQL API,
+ * which needs a token, and only matter while the pull request is open, so they are null otherwise.
+ */
+export async function fetchPullRequestStatus(repository: string, branch: string, token?: string): Promise<PullRequestStatus | null> {
+  const pull = await fetchPullRequest(repository, branch, token);
+  if (!pull) return null;
+  const none = { ...pull, checks: null, review: null };
+  if (!token || (pull.state !== "open" && pull.state !== "draft")) return none;
+  const [owner, name] = repository.split("/");
+  const response = await fetch("https://api.github.com/graphql", {
+    method: "POST",
+    headers: { ...githubHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ query: checksQuery, variables: { owner, name, number: pull.number } }),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
+  if (!response?.ok) return none;
+  type Answer = {
+    data?: { repository?: { pullRequest?: { reviewDecision: string | null; commits: { nodes: { commit: { statusCheckRollup: { state: string } | null } }[] } } | null } | null };
+  };
+  const found = ((await response.json().catch(() => ({}))) as Answer).data?.repository?.pullRequest;
+  const rollup = found?.commits.nodes[0]?.commit.statusCheckRollup?.state;
+  const decision = found?.reviewDecision;
+  return { ...pull, checks: (rollup ? checksByState[rollup] : undefined) ?? null, review: (decision ? reviewByDecision[decision] : undefined) ?? null };
+}
+
+/** How long a branch's pull request is kept before it is looked up again, while the dashboard asks for it. */
+const pullRequestMaxAgeMs = 3 * 60_000;
+
+/**
+ * The pull requests of the branches the dashboard shows sessions on. `get` answers from what it last looked up and
+ * starts a lookup when that is missing or old, calling `changed` when the answer differs. Branches are looked up only
+ * with a GitHub token, as GitHub allows few requests without one.
+ */
+export class PullRequests {
+  private readonly held = new Map<string, { pullRequest: PullRequest | null; at: number }>();
+  private readonly looking = new Set<string>();
+
+  constructor(
+    private readonly token: () => string | undefined,
+    private readonly changed: () => void,
+    private readonly fetch = fetchPullRequest,
+  ) {}
+
+  get(repository: string, branch: string): PullRequest | null {
+    const key = `${repository}#${branch}`;
+    const held = this.held.get(key);
+    const token = this.token();
+    if (token && !this.looking.has(key) && (!held || Date.now() - held.at >= pullRequestMaxAgeMs)) {
+      this.looking.add(key);
+      void this.fetch(repository, branch, token)
+        .then((pullRequest) => {
+          this.held.set(key, { pullRequest, at: Date.now() });
+          if (JSON.stringify(pullRequest) !== JSON.stringify(held?.pullRequest ?? null)) this.changed();
+        })
+        .finally(() => this.looking.delete(key));
+    }
+    return held?.pullRequest ?? null;
+  }
 }

@@ -1,4 +1,4 @@
-import type { Usage, VmStats } from "@vmbridge/contracts";
+import type { GpuStats, Usage, VmStats } from "@vmbridge/contracts";
 import type { Fleet } from "../fleet.ts";
 import { checkoutRoot } from "./runtime.ts";
 
@@ -7,6 +7,8 @@ import { checkoutRoot } from "./runtime.ts";
  * and a part the VM lacks (PSI, cgroup files) prints nothing. Containers see the host in /proc/meminfo,
  * so their cgroup v2 limits are read too. CPU is measured over one second from the cgroup's
  * `usage_usec` when there is one, else from /proc/stat: /proc/loadavg would show a container's host.
+ * GPUs come from nvidia-smi in the VM rather than a provider's API: Vast.ai's GPU figures come from the
+ * host and lag behind, and nvidia-smi works the same on every provider.
  */
 export const statsCommand = `exec 2>/dev/null
 cg=/sys/fs/cgroup
@@ -22,6 +24,7 @@ echo @nproc; nproc || getconf _NPROCESSORS_ONLN
 echo @df; df -Pk ${checkoutRoot}
 sleep 1
 cpu 1
+echo @gpu; nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits
 `;
 
 /**
@@ -109,11 +112,34 @@ function disk(parts: Map<string, string>): Usage | null {
   return { used: (size - available) * 1024, total: size * 1024 };
 }
 
+/** One CSV line per GPU. nvidia-smi prints "[N/A]" or "[Not Supported]" for what a GPU lacks, which reads as null. */
+function gpus(parts: Map<string, string>): GpuStats[] {
+  const mib = 2 ** 20;
+  return (parts.get("gpu") ?? "")
+    .trim()
+    .split("\n")
+    .map((line) => line.split(",").map((field) => field.trim()))
+    .filter(([name, ...values]) => name && values.length === 6)
+    .map(([name, usage, used, total, temperature, draw, limit]) => {
+      const percent = number(usage);
+      const memoryUsed = number(used);
+      const memoryTotal = number(total);
+      const watts = number(draw);
+      return {
+        name: name!,
+        usage: percent === null ? null : percent / 100,
+        memory: memoryUsed !== null && memoryTotal ? { used: memoryUsed * mib, total: memoryTotal * mib } : null,
+        temperature: number(temperature),
+        power: watts === null ? null : { draw: watts, limit: number(limit) },
+      };
+    });
+}
+
 export function parseStats(output: string, at: number): VmStats {
   const parts = sections(output);
   const mem = memory(parts);
   const pressure = number(parts.get("psi")?.match(/^some avg10=([\d.]+)/m)?.[1]);
-  return { at, memory: mem, memoryPressure: pressure, cpu: cpu(parts), disk: disk(parts), highMemory: highMemory(mem, pressure) };
+  return { at, memory: mem, memoryPressure: pressure, cpu: cpu(parts), disk: disk(parts), highMemory: highMemory(mem, pressure), gpus: gpus(parts) };
 }
 
 /**

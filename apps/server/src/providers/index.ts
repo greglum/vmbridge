@@ -1,4 +1,4 @@
-import { Boxd, NotFoundError } from "@boxd-sh/sdk";
+import { Boxd, NotFoundError, type Proxy } from "@boxd-sh/sdk";
 import { Boxd as BoxdWeb } from "@boxd-sh/sdk/web";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { boxd } from "@opencoredev/sandbox-sdk/boxd";
@@ -13,8 +13,10 @@ import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
 import { kubiProvider } from "./kubi.ts";
+import { vastProvider } from "./vast.ts";
+import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { required, type ProviderDefinition } from "./types.ts";
+import { required, type Box, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState, ScreenStream } from "./types.ts";
 
@@ -31,10 +33,54 @@ async function ignoreNotFound(request: Promise<unknown>) {
 // boxd suspends on its own after this long without traffic, in case VM Bridge is down.
 const boxdIdleTimeoutMs = minutes(60);
 
+interface BoxdProxies {
+  list(machine: string): Promise<Pick<Proxy, "name" | "domain">[]>;
+  create(machine: string, name: string, port: number): Promise<unknown>;
+}
+
+/**
+ * A route to `port` beside the machine's default one, which T3 holds: boxd's own preview would point the default route
+ * at `port`. It is made once and stays with the machine, as pausing keeps it.
+ */
+async function boxdRoute(proxies: BoxdProxies, machine: string, port: number) {
+  const name = `port-${port}`;
+  const find = async () => (await proxies.list(machine)).find((proxy) => proxy.name === name);
+  let route = await find();
+  let made = false;
+  if (!route) {
+    await proxies.create(machine, name, port);
+    route = await find();
+    made = true;
+  }
+  if (!route) throw new Error(`boxd made no route to port ${port}.`);
+  const url = `https://${route.domain}`;
+  if (made) await reachable(url);
+  return { url };
+}
+
+/**
+ * A new boxd route takes up to about 20 seconds before requests reach it at all. Any answer, even an error for a port
+ * nothing listens on yet, means it is in place. Gives up after a minute and leaves the caller to fail as before.
+ */
+async function reachable(url: string) {
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    const answered = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(5000) }).then(
+      async (response) => {
+        await response.body?.cancel();
+        return true;
+      },
+      () => false,
+    );
+    if (answered) return;
+    await sleep(500);
+  }
+}
+
 /** boxd over grpc-js, through the SDK's boxd adapter. The default on Bun. */
 function boxdGrpcDriver(apiKey: string) {
   const provider = boxd({ apiKey });
-  return sdkDriver({
+  const driver = sdkDriver({
     id: "boxd",
     provider,
     sleep: "pause",
@@ -53,18 +99,31 @@ function boxdGrpcDriver(apiKey: string) {
       }
     },
   });
+  return {
+    ...driver,
+    async preview(box: Box, port: number) {
+      const client = new Boxd({ apiKey });
+      try {
+        return await boxdRoute(client.machines.proxies, box.id, port);
+      } finally {
+        await client.close();
+      }
+    },
+  };
 }
 
 /** boxd over gRPC-web, for Workers. Its provider deletes snapshots itself. */
 function boxdWebDriver(apiKey: string) {
-  const provider = boxdWeb(new BoxdWeb({ apiKey, timeout: 30_000, maxRetries: 0 }), { apiKey });
-  return sdkDriver({
+  const client = new BoxdWeb({ apiKey, timeout: 30_000, maxRetries: 0 });
+  const provider = boxdWeb(client, { apiKey });
+  const driver = sdkDriver({
     id: "boxd",
     provider,
     sleep: "pause",
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
     listSleeping: provider.listSleeping,
   });
+  return { ...driver, preview: (box: Box, port: number) => boxdRoute(client.machines.proxies, box.id, port) };
 }
 
 const boxdProvider: ProviderDefinition = {
@@ -255,6 +314,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   kubi: kubiProvider,
   railway: railwayProvider,
   superserve: superserveProvider,
+  vast: vastProvider,
 };
 
 /** Whether VMs on this provider have a screen to watch (see watch/). */

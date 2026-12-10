@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { version } from "../../../package.json" with { type: "json" };
 import { Admin } from "./admin.ts";
+import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
 import { bunMachine } from "./bun/machine.ts";
@@ -22,6 +23,7 @@ import { bridgeJobs } from "./jobs.ts";
 import { fetchGitHubAccount } from "./github.ts";
 import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
+import { isOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { networkInfo, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -41,6 +43,7 @@ export const databasePath = (dir = dataDir()) => join(dir, "main.db");
 /** Running as the compiled release binary, not with Bun from source. Only the binary can update itself. */
 export const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
 export { checksumFor, isNewer, latestVersion, releaseRepo } from "./release.ts";
+export { tokenExchange } from "./gateway/http.ts";
 
 /**
  * Data saved before encryption existed is sealed, until `openEncryption` says that ran. Each table moves in one
@@ -55,6 +58,22 @@ function plaintext(db: Sql, dir: string, migrated: boolean, tables: { plaintext(
     // Rewrites the database so the replaced plain text is not left behind in free pages or the write-ahead log.
     db.exec("VACUUM");
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+}
+
+/**
+ * Signs this machine's `vmbridge` CLI in as a paired device, without the dashboard: whoever can read the data folder
+ * can run VM Bridge itself. It shows in the dashboard's devices, where it can be removed. Returns its bearer token.
+ */
+export function pairThisMachine(name: string, dir = dataDir()) {
+  const db = openDatabase(databasePath(dir));
+  try {
+    const clients = new Clients(db);
+    const token = clients.exchange(clients.createLink(name).token);
+    if (!token) throw new Error("VM Bridge could not pair this machine.");
+    return token;
+  } finally {
+    db.close();
   }
 }
 
@@ -110,7 +129,7 @@ export async function start(options: StartOptions = {}) {
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, stats, usage, budget, hub, gateway, auth, watch } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth, watch } = bridge;
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
   let listeners: Listeners<Socket>;
@@ -160,9 +179,11 @@ export async function start(options: StartOptions = {}) {
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
         const { pathname: path, search } = new URL(request.url);
-        // A body without a length (chunked) could otherwise grow to the upload limit.
+        // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
+        // arrive, and its prompts can carry files.
         const length = request.headers.get("content-length");
-        if (request.body && !path.startsWith(uploadPrefix) && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
+        const opencodeRequest = isOpenCodeRequest(request);
+        if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
         // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.
@@ -173,6 +194,12 @@ export async function start(options: StartOptions = {}) {
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
         const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
+        // Before T3's paths: `opencode api` asks for /api/ paths at the root.
+        if (opencodeRequest) {
+          // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
+          server.timeout(request, 100);
+          return opencode.fetch(request, relay);
+        }
         if (isT3Path(path)) return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay);
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);
@@ -219,11 +246,14 @@ export async function start(options: StartOptions = {}) {
   const addresses = { name: "addresses", everyMs: 5_000, run: () => listeners.apply() };
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
-    ...bridgeJobs({ hub, fleet, stats, usage, budget, traffic, watch }),
+    ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }),
     localSkills,
     ...(host ? [] : [addresses]),
     ...(compiled ? [release.job] : []),
   ]);
+  // Timers first run an hour from now, and a server restarted more often than that would never refresh an idle Boat
+  // connection. Workers' first alarm already runs every job.
+  void boat.keepFresh().catch(() => {});
   void fleet.resume();
   // Accounts saved by older versions lack the details the dashboard shows.
   const githubToken = secrets.get("github.token");
