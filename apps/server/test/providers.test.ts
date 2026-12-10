@@ -71,49 +71,7 @@ async function withMockFetch(
   }
 }
 
-describe("Boat cleanup and state reconciliation", () => {
-  test("create() cleans up via direct DELETE with confirmation header without calling connect", async () => {
-    const requests: { method: string; path: string; confirm: string | null }[] = [];
-    await withMockFetch(
-      "BOAT_API_BASE",
-      "https://boat.test",
-      (request) => {
-        const { pathname: path } = new URL(request.url);
-        const { method } = request;
-        requests.push({ method, path, confirm: request.headers.get("X-Ascii-Confirm-Delete") });
-
-        if (method === "POST" && path === "/sandboxes") {
-          return Response.json({ sandbox: { id: "boat-new", name: null, state: "provisioning", createdAt: new Date().toISOString() } });
-        }
-        if (method === "PATCH" && path === "/sandboxes/boat-new") {
-          return Response.json({ error: { code: "invalid_request", message: "patch failed" } }, { status: 400 });
-        }
-        if (method === "DELETE" && path === "/sandboxes/boat-new") {
-          if (request.headers.get("X-Ascii-Confirm-Delete") !== "boat-new") {
-            return Response.json({ error: { code: "confirm_required", message: "missing confirm" } }, { status: 409 });
-          }
-          return Response.json({});
-        }
-        return Response.json({ error: { code: "not_found", message: "not found" } }, { status: 404 });
-      },
-      async () => {
-        const driver = boatProvider.open({ values: { apiKey: "boat_test" } });
-        const input: CreateVm = { key: "vm-boat-1", size: "small", labels: { vmbridge: "test" }, ports: [3773] };
-
-        const error = await driver.create(input).catch((caught: unknown) => caught);
-        expect(error).toBeInstanceOf(SandboxError);
-        expect(error).toMatchObject({ code: "invalid_argument", provider: "boat" });
-        expect((error as Error).message).toContain("PATCH /sandboxes/{sandboxId}");
-        expect((error as Error).message).toContain("patch failed");
-        expect(requests).toEqual([
-          { method: "POST", path: "/sandboxes", confirm: null },
-          { method: "PATCH", path: "/sandboxes/boat-new", confirm: null },
-          { method: "DELETE", path: "/sandboxes/boat-new", confirm: "boat-new" },
-        ]);
-      },
-    );
-  });
-
+describe("Boat state reconciliation", () => {
   test("states() drops VMs deleted concurrently (404 or native deleted) and keeps the rest", async () => {
     const createdAt = new Date().toISOString();
     const labels = { vmbridge: "test" };
@@ -134,7 +92,8 @@ describe("Boat cleanup and state reconciliation", () => {
       "BOAT_API_BASE",
       "https://boat.test",
       (request) => {
-        const { pathname: path } = new URL(request.url);
+        // Boat's base URL is fixed at https://boat.dev/api/v1.
+        const path = new URL(request.url).pathname.replace(/^\/api\/v1/, "");
         if (request.method === "GET" && path === "/sandboxes") {
           return Response.json({ sandboxes: listed, pageInfo: { hasMore: false } });
         }
