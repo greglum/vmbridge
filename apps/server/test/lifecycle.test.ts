@@ -118,6 +118,11 @@ function setup(skillRoots?: string[]) {
   /** The VM's files, and its T3 server: whether it runs and the env file it started with, as agents inherit it. */
   const files: Record<string, string> = {};
   const server = { running: false, env: "", starts: 0, restarts: 0, failRestart: false };
+  /**
+   * What OpenCode's server on the VM says about its agents, or another probe `answer`, and how often VM Bridge stopped
+   * it. With `failStop`, stopping it fails.
+   */
+  const opencode = { busy: false, answer: undefined as string | undefined, stops: 0, failStop: false };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -132,12 +137,18 @@ function setup(skillRoots?: string[]) {
   };
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = (program: string) => {
+    // OpenCode's stop script.
+    if (program.includes("pkill -KILL")) {
+      if (opencode.failStop) return failed;
+      opencode.stops++;
+      return ok();
+    }
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
-    const incoming = "/workspace/.vmbridge/codex/auth.json.incoming";
-    if (files[incoming] !== undefined) {
-      files["/workspace/.vmbridge/codex/auth.json"] = files[incoming];
-      delete files[incoming];
+    const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
+    if (incoming) {
+      files["/workspace/.vmbridge/codex/auth.json"] = incoming[1];
+      delete files[incoming[0]];
     }
     if (!program.includes("setup.sh")) return ok();
     const report = [
@@ -155,9 +166,10 @@ function setup(skillRoots?: string[]) {
       if (command.includes("auth session issue")) return ok("token");
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
+      if (command.includes("/api/session/active")) return ok(opencode.answer ?? (opencode.busy ? "busy" : "idle"));
       // As skills.mjs does, minus the files.
       if (command.includes("skills.mjs")) {
-        const incoming = JSON.parse(files["/workspace/.vmbridge/skills-incoming.json"]!) as {
+        const incoming = JSON.parse(files[command.split(" ").at(-1)!]!) as {
           fingerprint: string;
           skills: { name: string; hash: string }[];
           instructions: { agent: string; text: string }[];
@@ -187,6 +199,7 @@ function setup(skillRoots?: string[]) {
       startServer();
     },
     process: () => ({
+      stop: async () => {},
       restart: async () => {
         server.restarts++;
         order.push("restart");
@@ -217,7 +230,7 @@ function setup(skillRoots?: string[]) {
     return fleet;
   };
   const fleet = newFleet();
-  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, skills, synced, order, calls };
+  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, opencode, skills, synced, order, calls };
 }
 
 describe("creating and deleting VMs", () => {
@@ -355,6 +368,26 @@ describe("waking", () => {
     await until(() => t3.sockets.size === 0);
   });
 
+  test("looking for a running OpenCode never starts one, runs nothing on the VM, and skips VMs it never ran on", async () => {
+    const { fleet, store, calls } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    calls.length = 0;
+    expect(await fleet.runningOpenCode(vm.id)).toBeNull();
+    expect(calls).toEqual([]);
+
+    // After a restart VM Bridge holds no connection: one preview makes it, and later looks reuse it.
+    store.updateVm(vm.id, { opencodePassword: "pw" });
+    expect(await fleet.runningOpenCode(vm.id)).not.toBeNull();
+    expect(await fleet.runningOpenCode(vm.id)).not.toBeNull();
+    expect(calls).toEqual(["preview"]);
+
+    await fleet.sleep(vm.id);
+    calls.length = 0;
+    expect(await fleet.runningOpenCode(vm.id)).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
   test("waking a paused VM takes one command in it, and using a connected VM takes none", async () => {
     const { fleet, calls } = setup();
     const vm = await fleet.create();
@@ -486,13 +519,13 @@ describe("placing new threads", () => {
     const context = setup();
     context.fleet.onConnect = async () => {};
     context.store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
-    const primary = await context.fleet.place("p1");
     const turns = new Map<string, number>();
+    context.fleet.load = (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(context.fleet.backend(vm.id)), turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null });
+    const primary = await context.fleet.place("p1");
     const claimed: string[] = [];
     const placeThread = (only?: ReadonlySet<string>) =>
       context.fleet.placeThread("p1", {
         only,
-        load: (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(context.fleet.backend(vm.id)), turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null }),
         placed: (vmId) => claimed.push(vmId),
         progress: () => {},
       });
@@ -520,6 +553,52 @@ describe("placing new threads", () => {
     expect(store.project("p1")?.vms[1]?.checkoutPath).toBe("/workspace/app");
   });
 
+  test("a new repository shares a VM that has room, and gets a new VM once none has", async () => {
+    const { primary, turns, fleet, store, events } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    events.length = 0;
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(events).not.toContain("create");
+    expect(store.project("p2")?.vms.map((entry) => [entry.vmId, entry.checkoutPath])).toEqual([[primary, "/workspace/web"]]);
+
+    turns.set(primary, 4);
+    store.insertProject({ id: "p3", url: "https://github.com/acme/api.git", branch: null, title: "api", createdAt: 0 });
+    const third = await fleet.place("p3");
+    expect(third).not.toBe(primary);
+    expect(events).toContain("create");
+  });
+
+  test("a full repository's next thread goes to another repository's VM with room before a new VM", async () => {
+    const { primary, turns, fleet, store, events, placeThread } = await placed();
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const other = await fleet.place("p2");
+    expect(other).not.toBe(primary);
+    events.length = 0;
+    expect(await placeThread()).toEqual({ vmId: other, notice: null });
+    expect(events).not.toContain("create");
+    expect(store.project("p1")?.vms.map((entry) => [entry.vmId, entry.checkoutPath])).toEqual([
+      [primary, "/workspace/app"],
+      [other, "/workspace/app"],
+    ]);
+  });
+
+  test("a repository named like one already on the VM goes in under its owner's name", async () => {
+    const { primary, fleet, store } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/other/app.git", branch: null, title: "app", createdAt: 0 });
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(store.project("p2")?.vms[0]?.checkoutPath).toBe("/workspace/other-app");
+  });
+
+  test("two repositories with the same name placed at once on one VM get different folders", async () => {
+    const { primary, fleet, store } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    store.insertProject({ id: "p3", url: "https://github.com/other/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await Promise.all([fleet.place("p2"), fleet.place("p3")])).toEqual([primary, primary]);
+    const folders = ["p2", "p3"].map((id) => store.project(id)?.vms[0]?.checkoutPath);
+    expect(folders.toSorted()).toEqual(["/workspace/other-web", "/workspace/web"]);
+  });
+
   test("with the budget spent, a full project gets no new VM: the thread goes to its awake VM with the busy notice", async () => {
     const { primary, turns, fleet, store, events, placeThread } = await placed();
     turns.set(primary, 4);
@@ -538,6 +617,65 @@ describe("placing new threads", () => {
     await Bun.sleep(2);
     fleet.refusal = () => "VM Bridge reached this month's budget.";
     await expect(placeThread()).rejects.toThrow("VM Bridge reached this month's budget.");
+  });
+
+  test("waking a VM for a placement says which VM, and what the wake is doing as it goes", async () => {
+    const { primary, fleet, store } = await placed();
+    await fleet.sleep(primary);
+    await Bun.sleep(2);
+    const steps: string[] = [];
+    const details: string[] = [];
+    await fleet.placeThread("p1", {
+      placed: () => {},
+      progress: (step) => steps.push(step),
+      detail: (text) => details.push(text),
+    });
+    expect(steps).toEqual([`Waking ${store.vm(primary)!.name} on boxd`]);
+    expect(details).toEqual(["Waiting for boxd", "Preparing the VM", "Starting T3", "Waiting for T3 to answer", "Reading T3's settings"]);
+  });
+
+  test("for OpenCode, a placement waits only until the VM is prepared, never for T3, which goes on starting", async () => {
+    const { primary, fleet } = await placed();
+    await fleet.sleep(primary);
+    await Bun.sleep(2);
+    const t3Answers = gate();
+    fleet.onConnect = () => t3Answers.promise;
+    const details: string[] = [];
+    const placement = await fleet.placeThread("p1", {
+      placed: () => {},
+      progress: () => {},
+      detail: (text) => details.push(text),
+      forOpenCode: true,
+    });
+    expect(placement.vmId).toBe(primary);
+    expect(details).toEqual(["Waiting for boxd", "Preparing the VM"]);
+    expect(fleet.machineReady(primary)).toBe(true);
+    expect(fleet.backend(primary)).toBeUndefined();
+    t3Answers.release();
+    await until(() => Boolean(fleet.backend(primary)));
+  });
+
+  test("T3 failing after OpenCode took the VM leaves it awake for OpenCode", async () => {
+    const { primary, fleet, store, events } = await placed();
+    await fleet.sleep(primary);
+    await Bun.sleep(2);
+    const t3Answers = gate();
+    fleet.onConnect = async () => {
+      await t3Answers.promise;
+      throw new Error("T3 sent something unexpected.");
+    };
+    const wake = fleet.ensure(primary);
+    wake.catch(() => {});
+    await fleet.machine(primary);
+    // As a worktree being made, or OpenCode starting, holds it.
+    const release = fleet.lease(primary);
+    events.length = 0;
+    t3Answers.release();
+    await expect(wake).rejects.toThrow("T3 sent something unexpected.");
+    release();
+    expect(events).toEqual([]);
+    expect(store.vm(primary)).toMatchObject({ state: "error" });
+    expect(fleet.machineReady(primary)).toBe(true);
   });
 
   test("a sleeping VM with room is woken before a new one is made", async () => {
@@ -611,6 +749,24 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake"]);
     expect(fleet.backend(vm.id)).toBeDefined();
     release();
+  });
+
+  test("waits while an agent runs in OpenCode, which counts as activity, and goes ahead an idle period after it stops", async () => {
+    const { fleet, hub, store, events, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    opencode.busy = true;
+    const first = later();
+    await hub.sweep(first);
+    expect(events).toEqual(["create", "wake"]);
+    expect(store.vm(vm.id)?.lastActivityAt).toBe(first);
+
+    opencode.busy = false;
+    // Within the idle period of the last time it was busy, the VM is not even asked.
+    await hub.sweep(first + 60_000);
+    expect(events).toEqual(["create", "wake"]);
+    await hub.sweep(first + 24 * 60 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep"]);
   });
 
   test("is dropped when the VM started work while transcripts were being saved", async () => {
@@ -741,6 +897,20 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake", "sleep", "wake"]);
   });
 
+  test("a VM going to sleep is no longer ready, so a wake asked for then is not taken as activity", async () => {
+    const { fleet, store } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(fleet.machineReady(vm.id)).toBe(true);
+    const readyWhileSleeping: boolean[] = [];
+    fleet.on("changed", () => {
+      if (store.vm(vm.id)?.state === "sleeping") readyWhileSleeping.push(fleet.machineReady(vm.id));
+    });
+    await fleet.sleep(vm.id);
+    expect(readyWhileSleeping.length).toBeGreaterThan(0);
+    expect(readyWhileSleeping).not.toContain(true);
+  });
+
   test("streams the sleep ends see a sleeping VM, so T3 subscriptions stay open", async () => {
     const { fleet, store } = setup();
     const vm = await fleet.create();
@@ -825,6 +995,74 @@ describe("sign-in changes", () => {
     await hub.sweep();
     expect(server.restarts).toBe(1);
     expect(server.env).toContain("export OPENCODE_API_KEY='oc-new'");
+  });
+
+  test("a VM with an agent running in OpenCode restarts only once it stops, and then stops OpenCode too", async () => {
+    const { fleet, hub, store, files, server, signIns, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    // As once OpenCode has started there.
+    store.updateVm(vm.id, { opencodePassword: "vm-password" });
+    opencode.busy = true;
+
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    expect(files[envPath]).toContain("export OPENCODE_API_KEY='oc-new'");
+    await hub.sweep();
+    expect(server.restarts).toBe(0);
+    expect(opencode.stops).toBe(0);
+
+    opencode.busy = false;
+    await hub.sweep();
+    expect(server.restarts).toBe(1);
+    // The next OpenCode request starts it again, with the new key.
+    expect(opencode.stops).toBe(1);
+  });
+
+  test("an OpenCode that does not answer may be running an agent, so the VM waits to restart", async () => {
+    const { fleet, hub, store, server, signIns, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.updateVm(vm.id, { opencodePassword: "vm-password" });
+    opencode.answer = "unknown";
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    await hub.sweep();
+    expect(server.restarts).toBe(0);
+
+    // Nothing listening is as good as idle.
+    opencode.answer = "down";
+    await hub.sweep();
+    expect(server.restarts).toBe(1);
+  });
+
+  test("an OpenCode older than its clients runs no agents they started, so it counts as idle", async () => {
+    const { fleet, hub, store, server, signIns, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.updateVm(vm.id, { opencodePassword: "vm-password" });
+    opencode.answer = "old";
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    await hub.sweep();
+    expect(server.restarts).toBe(1);
+  });
+
+  test("a stop that fails while OpenCode still answers holds back the restart, which the next sweep tries again", async () => {
+    const { fleet, hub, store, server, signIns, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.updateVm(vm.id, { opencodePassword: "vm-password" });
+    opencode.failStop = true;
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    await hub.sweep();
+    expect(server.restarts).toBe(0);
+
+    opencode.failStop = false;
+    await hub.sweep();
+    expect(server.restarts).toBe(1);
+    expect(opencode.stops).toBe(1);
   });
 
   test("a VM held by a request restarts only once the request is done", async () => {

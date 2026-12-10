@@ -13,6 +13,21 @@ export const checkoutRoot = "/workspace";
 
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/**
+ * Clones `url` into `path`, unless `path` holds it already, through a folder of its own under `temp` that no other
+ * checkout can be, so nothing but `path` is ever touched. Exits 3 when `path` holds another repository.
+ */
+export function cloneProgram(url: string, path: string, branch: string | null, temp = root) {
+  return `if [ -d ${quote(`${path}/.git`)} ]; then
+  [ "$(git -C ${quote(path)} remote get-url origin)" = ${quote(url)} ] || { echo ${quote(`${path} holds another repository`)} >&2; exit 3; }
+else
+  staging="$(mktemp -d ${quote(temp)}/clone.XXXXXX)"
+  trap 'rm -rf "$staging"' EXIT
+  GIT_TERMINAL_PROMPT=0 git clone ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  mv "$staging/repository" ${quote(path)}
+fi`;
+}
+
 const codexAuthPath = `${root}/codex/auth.json`;
 
 const gitConfigPath = `${root}/gitconfig`;
@@ -120,6 +135,9 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
     `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
+    // prompts as root unless this says it is in one.
+    "export IS_SANDBOX=1",
     // Not exported: only start-t3.sh reads it, to record what the server starts with.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];
@@ -158,6 +176,20 @@ function gitConfig(github: VmCredentials["github"]) {
 export const setupStampPath = `${root}/setup-stamp`;
 
 /**
+ * OpenCode's clients speak its 2.x API, which npm ships as @opencode/cli. npm's opencode-ai is the 1.x line, which
+ * T3's own OpenCode agent keeps using, so this one gets its own folder.
+ */
+export const openCodeCliVersion = "2.4.2";
+export const openCodeDir = `${root}/opencode`;
+export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
+/**
+ * Installs the CLI unless the VM has this version. Setup starts it in the background and OpenCode's start runs it
+ * again, so it holds a lock: a start waits for an install already running instead of racing it. Its own npm cache keeps
+ * it from waiting on the cache lock of setup's install running beside it.
+ */
+export const installOpenCodeCli = `(command -v flock >/dev/null && flock 9; ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" || npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2) 9>${openCodeDir}/cli.lock`;
+
+/**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
  * it while the VM's stamp matches, so changing this text makes every VM run it once more.
  */
@@ -171,6 +203,25 @@ version="$1"
 stamp="$2"
 
 fetch() { if command -v curl >/dev/null; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }
+
+# The GitHub CLI, for agents opening pull requests. It signs in with GH_TOKEN. A pinned release, as GitHub's API
+# refuses anonymous calls from IPs that many VMs share (boxd), while release downloads have no such limit.
+# Optional: setup goes on without it. Every step is chained, as set -e does not apply inside a function called with ||.
+ghversion=2.105.0
+install_gh() {
+  local gharch
+  case "$(uname -m)" in x86_64) gharch=amd64 ;; aarch64|arm64) gharch=arm64 ;; *) return 1 ;; esac
+  # A new name each time, as for \`put\`.
+  ghnew="$(mktemp -d "$root/gh.XXXXXX")" &&
+    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$ghnew" --strip-components=1 &&
+    rm -rf "$root/gh" && mv "$ghnew" "$root/gh"
+}
+# In the background, from the start: it needs neither Node nor npm.
+if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; then
+  { install_gh || { rm -rf "\${ghnew:-}"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }; } &
+  gh_pid=$!
+fi
+mkdir -p "$root/gh-config"
 
 # t3 needs Node 20.11 or later (import.meta.dirname). E2B's base image has 20.9.
 node_ok() {
@@ -190,32 +241,41 @@ if ! command -v git >/dev/null; then
   else apt-get update -qq && apt-get install -y -qq git; fi
 fi
 
-# The GitHub CLI, for agents opening pull requests. It signs in with GH_TOKEN. A pinned release, as GitHub's API
-# refuses anonymous calls from IPs that many VMs share (boxd), while release downloads have no such limit.
-# Optional: setup goes on without it. Every step is chained, as set -e does not apply inside a function called with ||.
-ghversion=2.105.0
-install_gh() {
-  local gharch
-  case "$(uname -m)" in x86_64) gharch=amd64 ;; aarch64|arm64) gharch=arm64 ;; *) return 1 ;; esac
-  rm -rf "$root/gh.new" && mkdir -p "$root/gh.new" &&
-    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$root/gh.new" --strip-components=1 &&
-    rm -rf "$root/gh" && mv "$root/gh.new" "$root/gh"
-}
-if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; then
-  install_gh || { rm -rf "$root/gh.new"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }
-fi
-mkdir -p "$root/gh-config"
+# OpenCode's CLI, for \`vb opencode\`, in the background: setup does not wait for it, and OpenCode's start waits only
+# if it is still installing then.
+mkdir -p ${openCodeDir}
+setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2>&1 < /dev/null &
 
-# Images usually have Node and the agent CLIs already: install only what is missing, in one npm run.
-missing=()
+# Images usually have Node and the agent CLIs already: install only what is missing. T3 goes first, on its own: its
+# npm launcher downloads T3's runtime on first use, which takes about as long as installing the agent CLIs, so that
+# download runs beside their npm install rather than during a request.
+npm_install() { npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "$@"; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
-[ "$installed" = "$version" ] || missing+=("t3@$version")
-command -v codex >/dev/null || missing+=(@openai/codex)
-command -v claude >/dev/null || missing+=(@anthropic-ai/claude-code)
-[ \${#missing[@]} -eq 0 ] || npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "\${missing[@]}"
+[ "$installed" = "$version" ] || npm_install "t3@$version"
+# Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
+{ t3 --version >/dev/null || t3 --version >/dev/null; } &
+t3_pid=$!
+# An agent CLI counts only if it runs: when the download of a package's native binary fails, npm leaves the package
+# without it and reports success. One that does not run is installed again, once, after removing what npm left.
+agents_to_install() {
+  agents=()
+  codex --version >/dev/null 2>&1 || agents+=(@openai/codex)
+  claude --version >/dev/null 2>&1 || agents+=(@anthropic-ai/claude-code)
+}
+agents_to_install
+if [ \${#agents[@]} -gt 0 ]; then
+  npm_install "\${agents[@]}"
+  agents_to_install
+  if [ \${#agents[@]} -gt 0 ]; then
+    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/$package"; done
+    npm_install "\${agents[@]}"
+    agents_to_install
+    [ \${#agents[@]} -eq 0 ] || { echo "\${agents[*]} installed but does not run, twice. Setup will try again on the next connect." >&2; exit 1; }
+  fi
+fi
 mkdir -p "$root/codex" "$root/claude"
-# The npm launcher downloads the T3 runtime on first use. Do it now rather than during a request.
-t3 --version >/dev/null
+wait "$t3_pid"
+[ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
 git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || git config --global --add include.path "$root/gitconfig"
 
@@ -284,8 +344,9 @@ if (opencode !== undefined && !isObject(opencode)) process.exit(0);
 if (typeof opencode?.enabled === "boolean" || typeof opencode?.config?.enabled === "boolean") process.exit(0);
 settings.providerInstances = { ...instances, opencode: { driver: "opencode", ...opencode, enabled: true } };
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
-fs.writeFileSync(path + ".vmbridge-new", JSON.stringify(settings, null, 2) + "\\n");
-fs.renameSync(path + ".vmbridge-new", path);`;
+const temp = path + ".vmbridge-" + require("crypto").randomUUID();
+fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
+fs.renameSync(temp, path);`;
 
 /** Exits 0 when the first Codex auth.json was refreshed later than the second. */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);process.exit(at(process.argv[1])>at(process.argv[2])?0:1)`;
@@ -319,24 +380,53 @@ export function credentialsFingerprint(credentials: VmCredentials, encryption: E
   return encryption.fingerprint(JSON.stringify(rest));
 }
 
-/** Writes a file atomically, creating its folder, from base64 on stdin. */
-const put = `put() { mkdir -p "\${1%/*}" && base64 -d > "$1.vmbridge-new" && mv -f "$1.vmbridge-new" "$1"; }`;
+/** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
+const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error opencode-ai >&2`;
+
+/**
+ * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:
+ * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
+ * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
+ */
+export const put = `put() { local temp; mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" && { base64 -d > "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }; }; }`;
 
 /**
  * Shell lines writing each file with `put`. The content goes as base64 in a quoted heredoc, so it never reaches a
  * command line, where other users of the VM could read it, and nothing in it can end the heredoc early.
  */
-const writes = (files: Record<string, string>) =>
+export const writes = (files: Record<string, string>) =>
   Object.entries(files)
     .map(([path, text]) => `put ${quote(path)} <<'VMBRIDGE_FILE'\n${Buffer.from(text).toString("base64").replace(/.{1,76}/g, "$&\n")}VMBRIDGE_FILE`)
     .join("\n");
 
 /**
+ * Providers whose SDK sends stdin through several more requests than a file write and a plain command take together:
+ * Daytona about 1.7s a program against 0.5s. On E2B the file is slower than stdin.
+ */
+const programFileProviders = new Set(["daytona"]);
+
+/**
+ * The program goes up as a file only the VM's user can read, which becomes the command's stdin and is removed before
+ * anything in it runs. A file left by a command that never started is removed here.
+ */
+async function runFromFile(box: Box, program: string, timeoutMs: number) {
+  const path = `/tmp/.vmbridge-program-${crypto.randomUUID()}`;
+  await box.files.write(path, program, { mode: 0o600 });
+  try {
+    return await box.run(`(rm -f ${path}; exec bash -s) < ${path}`, { timeoutMs });
+  } catch (error) {
+    await box.run(`rm -f ${path}`).catch(() => {});
+    throw error;
+  }
+}
+
+/**
  * Runs a bash program in the VM in one exec. It goes on stdin, so the files it writes never reach a command line. Bash
  * reads `main` whole before running it, and it runs without stdin, so nothing it starts can read the rest of the program.
  */
-async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000) {
-  const result = await box.run("bash -s", { stdin: `set -euo pipefail\nmain() {\n${body}\n}\nmain </dev/null\n`, timeoutMs });
+export async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000) {
+  const program = `set -euo pipefail\nmain() {\n${body}\n}\nmain </dev/null\n`;
+  const result = programFileProviders.has(box.provider) ? await runFromFile(box, program, timeoutMs) : await box.run("bash -s", { stdin: program, timeoutMs });
   // Only stderr's tail: setup output is install noise, and stdout can hold the VM's Codex sign-in.
   if (!result.ok) throw new Error(`${what} failed (exit ${result.exitCode}): ${result.stderr.slice(-600)}`);
   return result.stdout;
@@ -386,7 +476,8 @@ export interface PreparedVm {
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string): Promise<PreparedVm> {
   const { files, removed } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
-  const incoming = `${codexAuthPath}.incoming`;
+  // A new name each time, as for `put`.
+  const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
   const tools: ScreenTools | undefined = credentials.screen && { screenId: box.id, kubi: Boolean(credentials.screen.kubiKey) };
   const lines = [
     "umask 077",
@@ -400,7 +491,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
     `if [ -n "\${OPENCODE_API_KEY:-}" ]; then`,
-    `  command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error opencode-ai >&2`,
+    `  ${installOpenCode}`,
     `  node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`,
     "fi",
     ...(tools ? [screenToolsSetup(tools)] : []),

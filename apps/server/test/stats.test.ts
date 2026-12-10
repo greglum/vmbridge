@@ -69,7 +69,19 @@ describe("parseStats", () => {
   test("reads df with a long device name and survives missing parts", () => {
     const df = "Filesystem                       1024-blocks    Used Available Capacity Mounted on\n/dev/disk/by-id/packstore-rootfs    29985524 3670060  26299080      13% /";
     expect(parseStats(output({ df }), 1).disk?.total).toBe(29985524 * 1024);
-    expect(parseStats("", 1)).toEqual({ at: 1, memory: null, memoryPressure: null, cpu: null, disk: null, highMemory: false });
+    expect(parseStats("", 1)).toEqual({ at: 1, memory: null, memoryPressure: null, cpu: null, disk: null, highMemory: false, gpus: [] });
+  });
+
+  test("reads each GPU from nvidia-smi, with what a GPU does not report left null", () => {
+    // A Vast.ai RTX 4090 at idle, then a GPU whose driver reports no power or temperature.
+    const gpu = "NVIDIA GeForce RTX 4090, 0, 40, 24564, 39, 28.82, 450.00\nNVIDIA A100-SXM4-80GB, 87, 61000, 81920, [N/A], [Not Supported], [Not Supported]";
+    expect(parseStats(output({ gpu }), 1).gpus).toEqual([
+      { name: "NVIDIA GeForce RTX 4090", usage: 0, memory: { used: 40 * 2 ** 20, total: 24564 * 2 ** 20 }, temperature: 39, power: { draw: 28.82, limit: 450 } },
+      { name: "NVIDIA A100-SXM4-80GB", usage: 0.87, memory: { used: 61000 * 2 ** 20, total: 81920 * 2 ** 20 }, temperature: null, power: null },
+    ]);
+    // No nvidia-smi, or one that failed with a message.
+    expect(parseStats(output(), 1).gpus).toEqual([]);
+    expect(parseStats(output({ gpu: "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver." }), 1).gpus).toEqual([]);
   });
 });
 

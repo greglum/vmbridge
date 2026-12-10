@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Alert02Icon, Cancel01Icon, CenterFocusIcon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
-import { vmSizes, type BridgeUpdate, type ClientInfo, type Overview, type ProjectInfo, type ProviderId, type SessionAgent, type TrafficEvent, type Usage, type VmInfo, type VmSize, type VmState, type VmStats } from "@vmbridge/contracts";
+import { vmSizes, type BridgeUpdate, type ClientInfo, type GpuStats, type Overview, type ProjectInfo, type ProviderId, type SessionAgent, type TrafficEvent, type Usage, type VmInfo, type VmSize, type VmState, type VmStats } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,7 +29,6 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -54,8 +53,10 @@ import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
 import { ago, api, useTick } from "./api.ts";
-import { AgentLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
+import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { ConnectOpenCode } from "./OpenCode.tsx";
+import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 
 /** A connection animates while it carried a request this recently. */
 const flowWindowMs = 8_000;
@@ -223,12 +224,6 @@ function CloudflareUpdate({ version }: { version: string }) {
   );
 }
 
-/** An agent's logo, or its first letter when VM Bridge has no logo for it. */
-function AgentAvatar({ agent, className }: { agent: SessionAgent; className?: string }) {
-  if (agent.kind) return <AgentLogo agent={agent.kind} bare className={className} />;
-  return <span className={cn("grid shrink-0 place-items-center text-[11px] font-semibold text-muted-foreground", className)}>{agent.name.slice(0, 1).toUpperCase()}</span>;
-}
-
 /** Every agent with a session on a VM, once each, side by side: without tiles, overlapping logos would run together. */
 function AgentStack({ agents }: { agents: SessionAgent[] }) {
   const unique = [...new Map(agents.map((agent) => [agent.kind ?? agent.name, agent])).values()];
@@ -248,6 +243,8 @@ function VmCard({ data }: NodeProps<VmNode>) {
   const settling = vm.state === "provisioning" || vm.state === "starting";
   // Three rows at most, so every card keeps the height the layout spaces them by.
   const shown = projects.length > 3 ? projects.slice(0, 2) : projects;
+  const sessionCount = vm.sessions.length + vm.openCodeSessions.length;
+  const agents = [...vm.sessions.flatMap((session) => (session.agent ? [session.agent] : [])), ...vm.openCodeSessions.map((): SessionAgent => ({ kind: "opencode", name: "OpenCode" }))];
   return (
     <div
       className={cn(
@@ -263,12 +260,12 @@ function VmCard({ data }: NodeProps<VmNode>) {
           <div className="truncate font-medium">{vm.name}</div>
           <div className="truncate text-xs text-muted-foreground">{vm.sizeLabel}</div>
         </div>
-        {vm.sessions.length > 0 && (
+        {sessionCount > 0 && (
           <span className="flex shrink-0 items-center gap-2.5 self-start text-xs text-muted-foreground">
-            <AgentStack agents={vm.sessions.flatMap((session) => (session.agent ? [session.agent] : []))} />
-            <span className="flex items-center gap-1.5" title={`${vm.sessions.length} ${vm.sessions.length === 1 ? "session" : "sessions"}`}>
+            <AgentStack agents={agents} />
+            <span className="flex items-center gap-1.5" title={`${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`}>
               <HugeiconsIcon icon={Message01Icon} className="size-3.5 text-faint" strokeWidth={1.75} />
-              {vm.sessions.length}
+              {sessionCount}
             </span>
           </span>
         )}
@@ -403,7 +400,9 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
   const now = useTick(1_000);
   const [selected, setSelected] = useState<string | null>(null);
   const [menuTarget, setMenuTarget] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<VmInfo | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // Looked up on each render, so the warning names a repository that joined the VM while the dialog was open.
+  const deleting = overview.vms.find((entry) => entry.id === deletingId) ?? null;
   const vm = overview.vms.find((entry) => entry.id === selected) ?? null;
   const narrow = useNarrow();
   // The nodes are rebuilt every tick. Without their measured sizes React Flow hides each card until it
@@ -463,7 +462,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
 
   return (
     <div className="relative h-full">
-      <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={setSelected} onPair={onPair} onDelete={setDeleting}>
+      <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={setSelected} onPair={onPair} onDelete={(target) => setDeletingId(target.id)}>
         <Stacked.Provider value={narrow}>
           <ReactFlow
             nodes={nodes}
@@ -500,11 +499,11 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
         </Stacked.Provider>
       </CanvasMenu>
       {vm && <VmDetails key={vm.id} vm={vm} overview={overview} now={now} onClose={() => setSelected(null)} />}
-      <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeleting(null)}>
+      <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeletingId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>Its disk and any work that is not pushed are lost.</AlertDialogDescription>
+            <AlertDialogDescription>{deleteWarning(overview.projects.filter((project) => deleting?.projects.includes(project.id)))}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -523,6 +522,20 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       </AlertDialog>
     </div>
   );
+}
+
+/** What deleting a VM loses. It names the repositories on it, as several can share one VM. */
+function deleteWarning(projects: ProjectInfo[]) {
+  const lost = "Its disk and any work that is not pushed are lost.";
+  if (projects.length === 0) return lost;
+  // Two repositories with the same name, from different owners, get their owner's name too.
+  const label = (project: ProjectInfo) => {
+    if (projects.filter((other) => other.title === project.title).length < 2) return project.title;
+    const owner = URL.parse(project.url)?.pathname.split("/").filter(Boolean).at(-2);
+    return owner ? `${owner}/${project.title}` : project.title;
+  };
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(projects.map(label));
+  return `It holds ${names}. ${lost}`;
 }
 
 /** Shows a failed menu action as a toast, since a menu has nowhere to show it once closed. */
@@ -711,6 +724,34 @@ function Meter({ label, value, share, high }: { label: string; value: string; sh
   );
 }
 
+function Reading({ label, value, high }: { label: string; value: string; high?: boolean }) {
+  return (
+    <div className="flex items-baseline justify-between gap-6 text-[13px]">
+      <span className="text-muted-foreground">{label}</span>
+      <span className={cn("truncate font-mono text-xs leading-5", high && "text-destructive")}>{value}</span>
+    </div>
+  );
+}
+
+function Gpu({ gpu, label }: { gpu: GpuStats; label: string }) {
+  // "NVIDIA GeForce RTX 4090" reads as "RTX 4090".
+  const name = gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/, "");
+  return (
+    <>
+      {gpu.usage === null ? (
+        <Reading label={label} value={name} />
+      ) : (
+        <Meter label={label} value={`${Math.round(gpu.usage * 100)}% of ${name}`} share={gpu.usage} />
+      )}
+      {gpu.memory && <Meter label={`${label} memory`} value={usage(gpu.memory)} share={gpu.memory.used / gpu.memory.total} />}
+      {gpu.temperature !== null && <Reading label={`${label} temperature`} value={`${Math.round(gpu.temperature)}°C`} high={gpu.temperature >= 85} />}
+      {gpu.power && (
+        <Reading label={`${label} power`} value={gpu.power.limit ? `${Math.round(gpu.power.draw)} / ${Math.round(gpu.power.limit)} W` : `${Math.round(gpu.power.draw)} W`} />
+      )}
+    </>
+  );
+}
+
 function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
   return (
     <section className="flex flex-col gap-2">
@@ -721,12 +762,7 @@ function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
       {stats ? (
         <div className="flex flex-col gap-3">
           {stats.memory && <Meter label="Memory" value={usage(stats.memory)} share={stats.memory.used / stats.memory.total} high={stats.highMemory} />}
-          {stats.memoryPressure !== null && (
-            <div className="flex items-baseline justify-between gap-6 text-[13px]">
-              <span className="text-muted-foreground">Memory pressure</span>
-              <span className={cn("font-mono text-xs leading-5", stats.memoryPressure >= 10 && "text-destructive")}>{stats.memoryPressure.toFixed(1)}%</span>
-            </div>
-          )}
+          {stats.memoryPressure !== null && <Reading label="Memory pressure" value={`${stats.memoryPressure.toFixed(1)}%`} high={stats.memoryPressure >= 10} />}
           {stats.cpu && (
             <Meter
               label="CPU"
@@ -735,6 +771,9 @@ function Resources({ stats, now }: { stats: VmStats | null; now: number }) {
             />
           )}
           {stats.disk && <Meter label="Disk" value={usage(stats.disk)} share={stats.disk.used / stats.disk.total} />}
+          {stats.gpus.map((gpu, index) => (
+            <Gpu key={index} gpu={gpu} label={stats.gpus.length > 1 ? `GPU ${index + 1}` : "GPU"} />
+          ))}
         </div>
       ) : (
         <p className="text-[13px] text-muted-foreground">Measuring.</p>
@@ -841,40 +880,27 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
                 <ItemMedia>
                   <ProjectIcon icon={project.icon} className="size-5" />
                 </ItemMedia>
-                <ItemContent>
+                <ItemContent className="min-w-0">
                   <ItemTitle>{project.title}</ItemTitle>
                   {project.branch && <ItemDescription className="font-mono text-xs">{project.branch}</ItemDescription>}
                 </ItemContent>
+                <ItemActions>
+                  <ConnectOpenCode project={project} />
+                </ItemActions>
               </Item>
             ))}
           </ItemGroup>
         </section>
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-medium text-muted-foreground">Sessions</h3>
-          {vm.sessions.length === 0 && <p className="text-[13px] text-muted-foreground">No sessions.</p>}
+          {vm.sessions.length + vm.openCodeSessions.length === 0 && <p className="text-[13px] text-muted-foreground">No sessions.</p>}
           <ItemGroup className="gap-1.5">
-            {vm.sessions.map((session) => {
-              const project = overview.projects.find((entry) => entry.id === session.projectId);
-              return (
-                <Item key={session.threadId} variant="outline" size="sm">
-                  {project && (
-                    <ItemMedia className="self-start pt-0.5" title={project.title}>
-                      <ProjectIcon icon={project.icon} className="size-5" />
-                    </ItemMedia>
-                  )}
-                  <ItemContent>
-                    <ItemTitle className="w-full justify-between">
-                      <span className="truncate">{session.title}</span>
-                      <Badge variant={session.working ? "default" : "secondary"}>{session.status}</Badge>
-                    </ItemTitle>
-                    <ItemDescription className="flex min-w-0 items-center gap-1.5 text-xs">
-                      {session.agent && <AgentAvatar agent={session.agent} className="size-4" />}
-                      <span className="truncate">{[session.agent?.name, session.model].filter(Boolean).join(" · ") || "No model"}</span>
-                    </ItemDescription>
-                  </ItemContent>
-                </Item>
-              );
-            })}
+            {vm.sessions.map((session) => (
+              <T3SessionItem key={session.threadId} session={session} project={overview.projects.find((project) => project.id === session.projectId)} />
+            ))}
+            {vm.openCodeSessions.map((session) => (
+              <OpenCodeSessionItem key={session.id} session={session} project={overview.projects.find((project) => project.id === session.projectId)} />
+            ))}
           </ItemGroup>
         </section>
       </div>
@@ -903,7 +929,7 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete {vm.name}?</AlertDialogTitle>
-                <AlertDialogDescription>Its disk and any work that is not pushed are lost.</AlertDialogDescription>
+                <AlertDialogDescription>{deleteWarning(projects)}</AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>

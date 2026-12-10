@@ -14,9 +14,11 @@ import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
+import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
+import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
@@ -58,6 +60,8 @@ export const bridgeScopes = [
   "source-control:write",
   "access:read",
   "providers:manage",
+  // Shortcuts and the settings in `fleetSettingKeys` are saved by VM Bridge. It refuses the rest by name.
+  "settings:write",
   // T3 clients show agents' browser tabs only with this scope. VM Bridge forwards what that takes, see `Rpc`.
   "preview:operate",
 ];
@@ -130,6 +134,10 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wakeNotices = new Map<string, WakeNotice>();
   /** Next-turn settings a VM refused, by thread and command type, until the thread's next message or a newer one accepted. */
   private readonly refusedSettings = new Map<string, Set<string>>();
+  /** Each VM's latest T3 settings send, which the next waits for. */
+  private readonly settingsSends = new Map<string, Promise<void>>();
+  /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
+  private readonly unsureSettings = new Set<string>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /** The most saving a VM's changed threads may add to putting it to sleep. What is not saved by then keeps its last copy. */
   sleepSaveMs = 15_000;
@@ -167,6 +175,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
+    fleet.load = (vm) => this.load(vm);
     fleet.on("waking", (vmId, fromSleep) => this.showWake(vmId, fromSleep));
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
     fleet.on("awake", (vmId) => {
@@ -175,6 +184,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // A save while the VM connected reached neither it (not yet awake) nor the mode it was sent.
       const backend = fleet.backend(vmId);
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
+      if (backend) void this.applyFleetSettings(vmId, backend);
       void this.replayHeld(vmId);
     });
     fleet.on("offline", (vmId) => {
@@ -221,6 +231,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.feedbackModes.set(vmId, (config.settings?.agentFeedback as Wire | undefined)?.mode);
     // Before the VM counts as awake, so the turns that woke it already use the mode.
     if (this.feedbackModes.get(vmId) !== this.settings.get("agentFeedback")) await this.applyAgentFeedback(vmId, backend);
+    await this.applyFleetSettings(vmId, backend);
 
     backend.request(
       "subscribeServerConfig",
@@ -231,6 +242,8 @@ export class Hub extends EventEmitter<HubEvents> {
           if (event.type === "snapshot") this.configs.set(vmId, event.config as ServerConfig);
           else if (event.type === "providerStatuses" && current) {
             current.providers = (event.payload as { providers: ProviderEntry[] }).providers;
+          } else if (event.type === "settingsUpdated" && current) {
+            current.settings = (event.payload as { settings: Wire }).settings;
           }
           const latest = this.configs.get(vmId);
           if (latest) this.store.saveSnapshot(vmId, "config", latest);
@@ -588,7 +601,9 @@ export class Hub extends EventEmitter<HubEvents> {
     base.auth = bridgeAuth;
     const agents = this.agents();
     base.providers = agents;
+    base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
     if (base.settings) {
+      base.settings = mergeSettings(base.settings, this.settings.get("t3Settings"));
       base.settings.addProjectBaseDirectory = "/projects";
       base.settings.providerInstances = Object.fromEntries(
         agents.map((agent) => [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled }]),
@@ -605,6 +620,74 @@ export class Hub extends EventEmitter<HubEvents> {
     base.threadSnapshotPagination = true;
     base.serverTime = new Date().toISOString();
     return base;
+  }
+
+  /**
+   * T3's default shortcuts, from the config a VM reported. T3 seeds each VM's `keybindings.json` with its defaults and
+   * VMs never get the shortcuts saved here, so what a VM reports is its release's defaults.
+   */
+  private defaultKeybindings(config = [...this.configs.values()][0]): ResolvedKeybinding[] {
+    return Array.isArray(config?.keybindings) ? (config.keybindings as ResolvedKeybinding[]) : [];
+  }
+
+  /** Saves the shortcuts `change` makes and returns what `server.upsertKeybinding` does: the shortcuts clients see. */
+  updateKeybindings(change: (saved: KeybindingRule[], defaults: ResolvedKeybinding[]) => KeybindingRule[]) {
+    const defaults = this.defaultKeybindings();
+    const saved = change(this.settings.get("keybindings"), defaults);
+    this.settings.set("keybindings", saved);
+    this.emit("config");
+    return { keybindings: resolveKeybindings(defaults, saved), issues: [] };
+  }
+
+  /**
+   * Saves T3 settings changed from T3's settings screen and sets them on every awake VM. Sleeping and new VMs get them
+   * as they connect. Throws naming the settings it can't save, without saving any.
+   */
+  updateFleetSettings(patch: Wire): Wire {
+    // Checked against a VM's own settings, which T3 checked, not ones VM Bridge saved: a saved null takes any kind.
+    const [entry] = this.configs;
+    if (!entry) throw new Error("VM Bridge is starting its first VM. Try again in a minute.");
+    const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
+    if (refused.length > 0) throw new Error(refused.join(", "));
+    this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
+    for (const vmId of this.fleet.connected()) {
+      const backend = this.fleet.backend(vmId);
+      if (backend) void this.applyFleetSettings(vmId, backend);
+    }
+    this.emit("config");
+    return this.config().settings as Wire;
+  }
+
+  /**
+   * Sets the saved T3 settings on a VM whose T3 does not have them yet. Never throws. One VM's run one at a time, so a
+   * save made while an earlier one is on its way compares with what that one left on the VM, not what it had before.
+   */
+  private applyFleetSettings(vmId: string, backend: Backend) {
+    const next = (this.settingsSends.get(vmId) ?? Promise.resolve()).then(() => this.sendFleetSettings(vmId, backend));
+    this.settingsSends.set(vmId, next);
+    void next.then(() => {
+      if (this.settingsSends.get(vmId) === next) this.settingsSends.delete(vmId);
+    });
+    return next;
+  }
+
+  private async sendFleetSettings(vmId: string, backend: Backend) {
+    const saved = this.settings.get("t3Settings");
+    if (Object.keys(saved).length === 0) return;
+    // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
+    if (!this.unsureSettings.has(vmId) && hasSettings(this.configs.get(vmId)?.settings, saved)) return;
+    try {
+      const settings = await backend.call<Wire>("server.updateSettings", { patch: saved }, 15_000);
+      this.unsureSettings.delete(vmId);
+      const config = this.configs.get(vmId);
+      if (config && settings && typeof settings === "object") {
+        config.settings = settings;
+        this.store.saveSnapshot(vmId, "config", config);
+      }
+    } catch (error) {
+      this.unsureSettings.add(vmId);
+      console.warn(`[hub] could not set T3 settings on VM ${vmId}: ${message(error)}`);
+    }
   }
 
   /** Agents across the fleet, preferring what a connected VM (or the given one) reports. */
@@ -963,7 +1046,6 @@ export class Hub extends EventEmitter<HubEvents> {
         if (threadId) {
           const placed = await this.fleet.placeThread(project.id, {
             only: await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy)),
-            load: (vm) => this.load(vm),
             placed: (id) => this.launches.set(threadId!, { vmId: id, at: Date.now() }),
             progress: report,
           });
@@ -1051,6 +1133,19 @@ export class Hub extends EventEmitter<HubEvents> {
   /** The VMs a new thread starting from `branch` must go to, when only some of the project's VMs have it. */
   private async branchHolders(projectId: string, branch: string | undefined) {
     return branch ? (await this.sparseBranches(projectId)).get(branch) : undefined;
+  }
+
+  /**
+   * The VM for a new OpenCode worktree, placed as a new top-level thread is. It counts toward that VM's load until
+   * placement forgets new launches, as OpenCode's sessions are not T3's to report.
+   */
+  placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void) {
+    return this.fleet.placeThread(projectId, {
+      detail,
+      placed: (vmId) => this.launches.set(`opencode:${crypto.randomUUID()}`, { vmId, at: Date.now() }),
+      progress,
+      forOpenCode: true,
+    });
   }
 
   /** One of a project's VMs as placement sees it, from the cached shell and the latest resource reading. */
@@ -1307,8 +1402,8 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Sleeps VMs idle longer than the configured minutes. The VM's own shell decides: a running
-   * turn, queued work, a pending approval, or an automation about to run keeps it awake. First, an idle
-   * VM still running with older sign-ins restarts T3 to take the new ones.
+   * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
+   * in OpenCode. First, an idle VM still running with older sign-ins restarts T3 to take the new ones.
    */
   async sweep(now = Date.now()) {
     const idleMs = this.settings.get("idleMinutes") * 60_000;
@@ -1332,8 +1427,12 @@ export class Hub extends EventEmitter<HubEvents> {
       if (!backend || !vm || this.fleet.leased(vmId)) continue;
       const shell = await backend.json<Shell>("/api/orchestration/shell").catch(() => null);
       if (!shell) continue;
-      if (await this.updateCredentials(vmId, shell)) continue;
-      if (hasLiveWork(shell) || this.runDue(vmId, now)) {
+      // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
+      // activity, so the next sweeps leave it for another idle period.
+      const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
+      const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
+      if (!openCode && (await this.updateCredentials(vmId, shell))) continue;
+      if (hasLiveWork(shell) || openCode || this.runDue(vmId, now)) {
         this.fleet.touch(vmId, now);
         this.setBusy(vmId, hasLiveWork(shell));
         await this.fleet.keepAlive(vmId).catch(() => {});
@@ -1380,7 +1479,9 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Restarts T3 on an idle VM running with older sign-ins. Returns whether it tried. */
   private async updateCredentials(vmId: string, shell: Shell) {
     if (!this.fleet.stale(vmId) || hasLiveWork(shell) || this.fleet.leased(vmId)) return false;
-    await this.fleet.restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell"))).catch(() => {});
+    await this.fleet
+      .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)))
+      .catch(() => {});
     return true;
   }
 
@@ -1400,7 +1501,7 @@ export class Hub extends EventEmitter<HubEvents> {
         await listing;
         // Caching took a while: work may have started on the VM meanwhile.
         const latest = await live.json<Shell>("/api/orchestration/shell");
-        if (hasLiveWork(latest)) return false;
+        if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return false;
         const own = this.owned(vmId, latest);
         this.reported.set(vmId, own);
         this.store.saveSnapshot(vmId, "shell", own);
